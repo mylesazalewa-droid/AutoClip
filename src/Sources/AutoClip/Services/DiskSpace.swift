@@ -7,15 +7,30 @@ enum DiskSpace {
     /// Free bytes on the disk holding `url` (macOS counts space it can clear, like caches)
     static func free(at url: URL = FileManager.default.temporaryDirectory) -> Int64 {
         let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        return v?.volumeAvailableCapacityForImportantUsage ?? Int64(v?.volumeAvailableCapacity ?? .max)
+        // Drives formatted ExFAT or FAT (most external drives) answer 0 for "important usage",
+        // so take whichever of the two counts is larger
+        let important = v?.volumeAvailableCapacityForImportantUsage ?? 0
+        let plain = Int64(v?.volumeAvailableCapacity ?? 0)
+        if v == nil { return .max }
+        return max(important, plain)
+    }
+
+    /// True when `url` is on the disk macOS runs from (not an external drive)
+    static func isThisMac(_ url: URL) -> Bool {
+        let v = try? url.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsRootFileSystemKey])
+        return v?.volumeIsRootFileSystem ?? v?.volumeIsInternal ?? true
     }
 
     static func text(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
     struct Full: LocalizedError {
         let free: Int64, needed: Int64, what: String
+        var onDrive: String? = nil
         var errorDescription: String? {
-            "This Mac is almost out of space: \(DiskSpace.text(free)) free, and \(what) needs about \(DiskSpace.text(needed)). " +
+            if let onDrive {
+                return "The drive \(onDrive) is almost out of space: \(DiskSpace.text(free)) free, and \(what) needs about \(DiskSpace.text(needed)). Free some space on it, or choose another folder in Settings, then try again."
+            }
+            return "This Mac is almost out of space: \(DiskSpace.text(free)) free, and \(what) needs about \(DiskSpace.text(needed)). " +
             "Free some space (the Storage page under More tools shows what AutoClip keeps), then try again."
         }
     }
@@ -24,8 +39,9 @@ enum DiskSpace {
     static func check(_ needed: Int64, for what: String, at url: URL = FileManager.default.temporaryDirectory) throws {
         let f = free(at: url)
         guard f >= needed + 500_000_000 else {
-            AppLog.write("Not enough space for \(what): \(text(f)) free, \(text(needed)) needed")
-            throw Full(free: f, needed: needed, what: what)
+            let drive = isThisMac(url) ? nil : ((try? url.resourceValues(forKeys: [.volumeNameKey]))?.volumeName ?? "you chose")
+            AppLog.write("Not enough space for \(what) at \(drive ?? "this Mac"): \(text(f)) free, \(text(needed)) needed")
+            throw Full(free: f, needed: needed, what: what, onDrive: drive)
         }
     }
 
