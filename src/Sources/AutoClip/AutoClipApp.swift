@@ -20,6 +20,10 @@ struct AutoClipApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) { }
+            // Quit closes any open panel first, so a panel in a hidden window can't stop it
+            CommandGroup(replacing: .appTermination) {
+                Button("Quit AutoClip") { Relaunch.quitClosingPanels() }.keyboardShortcut("q")
+            }
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { Task { await Updater.shared.check(manual: true) } }
                 Button("Activate AutoClip…") { ActivationWindow.show() }

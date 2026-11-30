@@ -9,6 +9,9 @@ import TipKit
 /// the right-click service, and taps on notifications.
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The Dock's Quit, logging out and scripts send this; it closes open panels first too
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleQuit(_:reply:)),
+                                                     forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEQuitApplication))
         NSApp.servicesProvider = ServiceProvider.shared
         // Use the icon in this copy of the app, not one macOS cached from an older version
         if let url = (Bundle.main.url(forResource: "AutoClipIcon", withExtension: "icns") ?? Bundle.main.url(forResource: "AppIcon", withExtension: "icns")), let icon = NSImage(contentsOf: url) {
@@ -50,6 +53,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    @objc func handleQuit(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        MainActor.assumeIsolated { Relaunch.quitClosingPanels() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

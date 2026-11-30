@@ -241,27 +241,56 @@ enum Relaunch {
     /// while one is showing (the first-run setup on a new Mac, for one).
     @MainActor
     static func quitAndReopen() {
-        if NSApp.modalWindow != nil { NSApp.abortModal() }
-        for w in NSApp.windows { if let sheet = w.attachedSheet { w.endSheet(sheet) } }
         afterQuit()
-        // A moment for the sheets to finish closing, then quit (asking again in case one was slow)
+        quit(force: true)
+    }
+
+    /// Quits, closing any open panel first: macOS turns a quit down while one is showing, even in a
+    /// window that's hidden behind another. Used for ⌘Q, the Dock's Quit and scripts.
+    @MainActor
+    static func quitClosingPanels() {
+        let open = NSApp.windows.filter { $0.attachedSheet != nil }.count
+        if open > 0 { AppLog.write("Quit: closing \(open) open panel\(open == 1 ? "" : "s") first") }
+        quit(force: false)
+    }
+
+    /// `force`: if it still won't quit after a few seconds, save and close anyway (when AutoClip is
+    /// about to reopen itself). Without it, a quit that's still turned down is left for the person.
+    @MainActor
+    private static func quit(force: Bool) {
+        if NSApp.modalWindow != nil { NSApp.abortModal() }
+        let blocked = NSApp.windows.contains { $0.attachedSheet != nil }
+        guard blocked || force else { NSApp.terminate(nil); return }
+        for w in NSApp.windows { if let sheet = w.attachedSheet { w.endSheet(sheet) } }
         Task { @MainActor in
-            for _ in 0..<10 {
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                for w in NSApp.windows { if let sheet = w.attachedSheet { w.endSheet(sheet) } }
+            // Asks a few times, in case a panel closes after all
+            for _ in 0..<4 {
                 NSApp.terminate(nil)
-            }
-            // Sharing the library with the other Mac may still be finishing (up to a minute)
-            for _ in 0..<150 where LibrarySync.shared.status != nil {
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
-            // Still open: something is holding it, so save and close anyway.
-            // The reopen helper is already waiting, so AutoClip comes straight back.
-            AppLog.write("Quit was held up; closing directly to reopen")
-            AutoReelsStore.shared.saveNow()
-            UserDefaults.standard.synchronize()
-            exit(0)
+            // Still turned down (a panel macOS won't let go of): do what quitting does, then close
+            await closeLikeQuit(reason: force ? "reopening" : "a panel was open")
         }
+    }
+
+    /// Everything a normal quit does: save clips, share the library with the other Mac when that's
+    /// on, tell everything AutoClip is closing (logs, the crash marker, settings), then close.
+    @MainActor
+    private static func closeLikeQuit(reason: String) async {
+        AppLog.write("Quit was held up (\(reason)); saving and closing")
+        AutoReelsStore.shared.saveNow()
+        let sync = LibrarySync.shared
+        if sync.folder != nil, !sync.holdSending {
+            if sync.status == nil { await sync.send() }
+            for _ in 0..<150 where sync.status != nil { try? await Task.sleep(nanoseconds: 400_000_000) }
+        }
+        if let d = NSApp.delegate as? NSApplicationDelegate {
+            d.applicationWillTerminate?(Notification(name: NSApplication.willTerminateNotification, object: NSApp))
+        }
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+        ProblemReports.shared.markQuitNormally()
+        UserDefaults.standard.synchronize()
+        exit(0)
     }
 
     static func afterQuit() {

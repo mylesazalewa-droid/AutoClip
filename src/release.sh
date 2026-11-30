@@ -71,6 +71,8 @@ codesign --verify --deep --strict "$APP"
 
 step "Making the DMG"
 DMG="$OUT/AutoClip-$VERSION.dmg"
+# Older versions' disk images are on GitHub already; keep only this one here
+find "$OUT" -maxdepth 1 -name 'AutoClip-*.dmg' ! -name "AutoClip-$VERSION.dmg" -delete
 rm -f "$DMG"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"

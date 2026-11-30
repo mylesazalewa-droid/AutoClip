@@ -33,6 +33,9 @@ final class ProblemReports: ObservableObject {
 
     func dismiss() { showSheet = false; crashedLastTime = false }
 
+    /// A quit AutoClip finished itself counts as normal, so the next launch doesn't report a crash
+    func markQuitNormally() { try? FileManager.default.removeItem(at: marker) }
+
     /// The report, exactly as it would be sent.
     func report(note: String) -> String {
         var lines = [
