@@ -93,8 +93,7 @@ struct AssessTab: View {
         for r in reels {
             if let p = ReelGenerator.sourceVideoPath(for: r), fm.fileExists(atPath: p), !out.contains(p) { out.append(p) }
         }
-        let dir = YTDLP.videosDir
-        let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        let files = YTDLP.allDirs.flatMap { (try? fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
         for f in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
         where ["mp4", "mov", "m4v", "webm", "mkv"].contains(f.pathExtension.lowercased()) && !YTDLP.isPartialStream(f) {
             if !out.contains(f.path) { out.append(f.path) }

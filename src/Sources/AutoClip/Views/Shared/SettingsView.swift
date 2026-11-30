@@ -98,6 +98,7 @@ private enum SettingsIndex {
         .init(title: "Movement", words: "zoom motion punch in", tab: "Clips"),
         .init(title: "Hook animation", words: "opening text title animation", tab: "Clips"),
         .init(title: "Save exports to", words: "folder export location drive", tab: "Clips"),
+        .init(title: "Save YouTube videos to", words: "youtube download external drive hard disk space folder", tab: "Clips"),
         .init(title: "Autopilot", words: "watch folder automatic import new sermons", tab: "Autopilot"),
         .init(title: "License", words: "activate key plan buy church solo trial", tab: "Plan"),
     ]
@@ -292,6 +293,7 @@ private struct ReelSettings: View {
     @AppStorage("ar_hookStyle") private var hookStyle = HookStyle.pop.rawValue
     @AppStorage("ar_targetDur") private var target: Double = 90
     @AppStorage("ar_lastOutputDir") private var exportFolder = ""
+    @AppStorage(YTDLP.folderKey) private var ytFolder = ""
     @AppStorage(OneClickSunday.key) private var autoGraphics = false
 
     var body: some View {
@@ -317,6 +319,24 @@ private struct ReelSettings: View {
                 Row(title: "Hook animation") {
                     Picker("", selection: $hookStyle) { ForEach(HookStyle.allCases) { Text($0.label).tag($0.rawValue) } }.labelsHidden().fixedSize()
                 }
+            }
+            SettingsSection(title: "YouTube videos") {
+                Row(title: "Save YouTube videos to",
+                    detail: ytFolder.isEmpty
+                        ? "AutoClip's own folder on this Mac. Choose an external drive if your Mac is short of space."
+                        : ytFolder.replacingOccurrences(of: NSHomeDirectory(), with: "~") + (FileManager.default.fileExists(atPath: ytFolder) ? "" : "  (not connected)")) {
+                    HStack(spacing: 8) {
+                        if !ytFolder.isEmpty { Button("Use AutoClip's folder") { ytFolder = "" }.buttonStyle(.link) }
+                        Button("Choose…") {
+                            let p = NSOpenPanel(); p.canChooseFiles = false; p.canChooseDirectories = true; p.canCreateDirectories = true
+                            p.prompt = "Save Here"
+                            p.message = "Where should videos downloaded from YouTube be saved?"
+                            if p.runModal() == .OK, let u = p.url { ytFolder = u.path }
+                        }
+                    }
+                }
+                Text("Videos already downloaded stay where they are. Keep the drive plugged in while you work on those messages.")
+                    .font(.ui(size: 12)).foregroundColor(.secondary)
             }
             SettingsSection(title: "Exports") {
                 Row(title: "Save exports to", detail: exportFolder.isEmpty ? "You'll be asked the first time" : exportFolder.replacingOccurrences(of: NSHomeDirectory(), with: "~")) {

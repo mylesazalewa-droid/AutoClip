@@ -29,11 +29,11 @@ enum MediaLibrary {
             }
         }
         let reels = AutoReelsStore.shared.reels
-        let youTube = YTDLP.videosDir.path
+        let youTube = YTDLP.allDirs.map(\.path)
         return await Task.detached(priority: .utility) { () -> [LibraryMedia] in
             let fm = FileManager.default
             for p in AssessTab.knownVideos(reels: reels) {
-                list.append(Candidate(path: p, title: "", source: p.hasPrefix(youTube) ? "YouTube" : "Assess",
+                list.append(Candidate(path: p, title: "", source: youTube.contains(where: { p.hasPrefix($0) }) ? "YouTube" : "Assess",
                                       date: (try? fm.attributesOfItem(atPath: p)[.creationDate] as? Date) ?? .distantPast))
             }
             var out: [LibraryMedia] = []

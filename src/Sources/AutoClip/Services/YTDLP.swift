@@ -70,9 +70,18 @@ enum YTDLP {
     }
 
     /// Where YouTube downloads are saved (shared by Auto Reels and Assess).
-    static var videosDir: URL {
-        AppPaths.folder("Videos")
+    /// Where YouTube downloads go: the folder chosen in Settings → Clips (an external drive, say),
+    /// otherwise AutoClip's own Videos folder.
+    static var videosDir: URL { chosenDir ?? defaultDir }
+
+    static let folderKey = "yt_download_folder"
+    static var defaultDir: URL { AppPaths.folder("Videos") }
+    static var chosenDir: URL? {
+        guard let p = UserDefaults.standard.string(forKey: folderKey), !p.isEmpty else { return nil }
+        return URL(fileURLWithPath: p, isDirectory: true)
     }
+    /// Every folder downloads have gone to, so earlier ones still show after the folder changes
+    static var allDirs: [URL] { [chosenDir, defaultDir].compactMap { $0 } }
 
     /// The yt-dlp to run: AutoClip's own (kept up to date) first, then a bundled or Homebrew one.
     static func executablePath() -> String? {
@@ -126,7 +135,15 @@ enum YTDLP {
     /// away, updates it and tries once more.
     static func download(_ url: String, progress: @escaping (Double, String) -> Void) async throws -> URL {
         // A full service in good quality can be a couple of gigabytes
-        try DiskSpace.check(2_500_000_000, for: "downloading a video", at: AppPaths.root)
+        if let chosen = chosenDir, !FileManager.default.fileExists(atPath: chosen.path) {
+            throw Failure(message: "The folder for YouTube videos (\(chosen.lastPathComponent)) isn't there. If it's on a drive, plug the drive in, or choose another folder in Settings → Clips.")
+        }
+        do { try DiskSpace.check(2_500_000_000, for: "downloading a video", at: videosDir) }
+        catch let full as DiskSpace.Full {
+            throw Failure(message: full.localizedDescription + (chosenDir == nil
+                ? " You can also save YouTube videos to an external drive: Settings → Clips → Save YouTube videos to."
+                : ""))
+        }
         var ytdlp = try await ready { msg in progress(0, msg) }
         do {
             return try await downloadOnce(url, ytdlp: ytdlp, progress: progress)
@@ -156,7 +173,8 @@ enum YTDLP {
 
     /// Without ffmpeg: fetch the picture and the sound separately, then put them together here.
     private static func downloadAndJoin(_ url: String, ytdlp: String, into dir: URL, progress: @escaping (Double, String) -> Void) async throws -> URL {
-        let work = FileManager.default.temporaryDirectory.appendingPathComponent("autoclip-yt-\(UUID().uuidString)")
+        // Work next to where the video ends up, so a full Mac disk doesn't matter when that's a drive
+        let work = dir.appendingPathComponent(".autoclip-yt-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
         let link = url.trimmingCharacters(in: .whitespacesAndNewlines)
