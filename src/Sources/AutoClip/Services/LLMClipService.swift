@@ -1110,21 +1110,39 @@ Respond with ONLY valid JSON, no markdown:
         guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"),
               let obj = try? JSONSerialization.jsonObject(with: Data(String(text[start...end]).utf8)) as? [String: Any],
               let segs = obj["segments"] as? [[String: Any]] else {
-            throw llmError("AI story wasn't valid JSON.\n\nResponse: \(text.prefix(400))")
+            throw answerError("AI story wasn't valid JSON.\n\nResponse: \(text.prefix(400))")
         }
         var ranges: [ClosedRange<Int>] = []
         var taken = Set<Int>()
+        // Sentence numbers may come back as 12, 12.0 or "12"
+        func number(_ v: Any?) -> Int? {
+            if let i = v as? Int { return i }
+            if let d = v as? Double { return Int(d) }
+            if let s = v as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
+            return nil
+        }
         for seg in segs {
-            guard var a = seg["from"] as? Int, var b = seg["to"] as? Int else { continue }
+            guard var a = number(seg["from"]), var b = number(seg["to"]) else { continue }
             if a > b { swap(&a, &b) }
             a = max(0, a); b = min(sentenceCount - 1, b)
             guard a <= b else { continue }
-            let r = a...b
-            // Drop overlaps with earlier picks or other reels
-            guard r.allSatisfy({ !taken.contains($0) && !avoid.contains($0) }) else { continue }
+            // A run that touches sentences used by earlier picks or other clips: keep the longest
+            // part that's still free, instead of throwing the whole run away
+            var best: ClosedRange<Int>?
+            var runStart: Int?
+            for i in a...(b + 1) {
+                let free = i <= b && !taken.contains(i) && !avoid.contains(i)
+                if free { if runStart == nil { runStart = i } }
+                else if let st = runStart {
+                    let r = st...(i - 1)
+                    if best == nil || r.count > best!.count { best = r }
+                    runStart = nil
+                }
+            }
+            guard let r = best else { continue }
             ranges.append(r); taken.formUnion(r)
         }
-        guard !ranges.isEmpty else { throw llmError("AI story had no usable segments.") }
+        guard !ranges.isEmpty else { throw answerError("AI story had no usable segments.") }
         let keywords = (obj["keywords"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         return StoryPlan(title: (obj["title"] as? String) ?? "", ranges: ranges, hook: (obj["hook"] as? String) ?? "",
                          keywords: Array(keywords.prefix(8)))
@@ -1364,6 +1382,13 @@ Respond with ONLY valid JSON, no markdown:
 
     private func llmError(_ msg: String) -> NSError {
         NSError(domain: "LLM", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+
+    /// The AI answered, but its answer couldn't be used. Nothing is wrong with the key or the
+    /// connection, so the next request may well work.
+    static let unusableAnswer = 2
+    private func answerError(_ msg: String) -> NSError {
+        NSError(domain: "LLM", code: Self.unusableAnswer, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 
     /// Pulls the segment array out of an LLM reply. Handles a bare array, an object wrapping

@@ -155,6 +155,7 @@ enum ReelPipeline {
             var usedSentences = Set<Int>()
             var usedClipIDs: Set<UUID> = []
             var aiOff: String?
+            var aiMade = 0
             for i in 0..<autoReels {
                 await upd(0.40 + Double(i) / Double(autoReels) * 0.10,
                           "Selecting clips for clip \(i + 1) of \(autoReels)…")
@@ -188,9 +189,17 @@ enum ReelPipeline {
                         await upd(0.40 + Double(i) / Double(autoReels) * 0.10,
                                   "AI built clip \(i + 1) ✓")
                         madeByAI = true
+                        aiMade += 1
+                    } catch let e as NSError where e.domain == "LLM" && e.code == LLMClipService.unusableAnswer {
+                        // One answer couldn't be used: this clip comes from the built-in picker,
+                        // and the AI still gets to try the next one
+                        AppLog.write("AI clip \(i + 1): answer couldn't be used (\(e.localizedDescription.prefix(80))); built-in picker made this one")
+                        await upd(0.40 + Double(i) / Double(autoReels) * 0.10,
+                                  "The built-in picker is choosing clip \(i + 1)…")
                     } catch {
                         // Don't lose the sermon over the AI: make the rest with the built-in picker and say why
                         aiOff = error.localizedDescription
+                        AppLog.write("AI clips stopped at clip \(i + 1): \(error.localizedDescription.prefix(120))")
                         await upd(0.40 + Double(i) / Double(autoReels) * 0.10,
                                   "AI couldn't help, so the built-in picker is choosing the clips…")
                     }
@@ -223,11 +232,18 @@ enum ReelPipeline {
             }
 
             if let aiOff {
-                let n = reelGroups.count
-                await MainActor.run {
-                    ExportNotes.shared.add("Your \(n) clip\(n == 1 ? " was" : "s were") made by AutoClip's built-in picker, because the AI couldn't be used: \(aiOff)\n\nFix the key in Settings → AI, then use Generate more to have AI pick clips too.",
-                                           title: "Clips are ready, without AI")
-                }
+                let n = max(1, reelGroups.count - aiMade)
+                let what = aiMade == 0
+                    ? "Your \(n) clip\(n == 1 ? " was" : "s were")"
+                    : "\(n) of your \(reelGroups.count) clips \(n == 1 ? "was" : "were")"
+                // Only point at the key when the key is the problem
+                let lower = aiOff.lowercased()
+                let next = lower.contains("key") || lower.contains("billing") || lower.contains("license")
+                    ? "Check Settings → AI, then use Generate more to have AI pick clips too."
+                    : "Use Generate more to have AI try again."
+                let note = "\(what) made by AutoClip's built-in picker, because the AI couldn't be used: \(aiOff)\n\n\(next)"
+                let title = aiMade == 0 ? "Clips are ready, without AI" : "Clips are ready"
+                await MainActor.run { ExportNotes.shared.add(note, title: title) }
             }
 
             // Reels are saved as editable drafts — nothing is rendered until the user
