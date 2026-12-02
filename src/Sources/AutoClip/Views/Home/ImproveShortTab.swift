@@ -24,7 +24,7 @@ struct ImproveShortTab: View {
 
     private func working(_ text: String) -> some View {
         VStack(spacing: 12) {
-            Text("Reviewing your short").font(Theme.display(26, weight: .medium)).foregroundColor(Theme.ink)
+            Text(model.queueTotal > 1 ? "Reviewing short \(model.queueDone + 1) of \(model.queueTotal)" : "Reviewing your short").font(Theme.display(26, weight: .medium)).foregroundColor(Theme.ink)
             ProgressView(value: model.progress).tint(Theme.action).frame(width: 340)
             Text(text).font(.ui(size: 13)).foregroundColor(Theme.muted)
             Button("Cancel") { model.cancel() }.buttonStyle(SecondaryButtonStyle(compact: true))
@@ -50,11 +50,21 @@ struct ImproveShortTab: View {
                 }
                 .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Theme.sand, lineWidth: dropping ? 2 : 0))
                 .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
-                    guard let p = providers.first else { return false }
-                    p.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
-                        guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                        DispatchQueue.main.async { model.start(url) }
+                    guard !providers.isEmpty else { return false }
+                    // Several videos can be dropped at once; they're reviewed one after another
+                    let group = DispatchGroup()
+                    var urls: [Int: URL] = [:]
+                    let lock = NSLock()
+                    for (n, p) in providers.enumerated() {
+                        group.enter()
+                        p.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
+                            if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                                lock.lock(); urls[n] = url; lock.unlock()
+                            }
+                            group.leave()
+                        }
                     }
+                    group.notify(queue: .main) { model.start(urls.keys.sorted().compactMap { urls[$0] }) }
                     return true
                 }
                 HStack(spacing: 8) {
@@ -129,9 +139,10 @@ struct ImproveShortTab: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie, .video, .mpeg4Movie, .quickTimeMovie]
         panel.canChooseDirectories = false
-        panel.message = "Choose the short you'd like to improve"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        model.start(url)
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose the shorts you'd like to improve (you can pick several)"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        model.start(panel.urls)
     }
 }
 
@@ -464,7 +475,11 @@ private struct ShortReviewPage: View {
 
     private var endingCard: some View {
         AssessCard(title: "Ending") {
-            if let last = review.ending?.line {
+            if let amen = review.amenLine {
+                Label("This is a prayer, so it always ends on the Amen.", systemImage: "hands.sparkles")
+                    .font(.ui(size: 13, weight: .medium)).foregroundColor(Theme.text)
+                Text("“\(line(amen))”").font(Theme.display(14).italic()).foregroundColor(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            } else if let last = review.ending?.line {
                 toggle($review.choices.useEnding, "Finish on this line", review.ending?.note)
                 Text("“\(line(last))”").font(Theme.display(14).italic()).foregroundColor(Theme.ink).fixedSize(horizontal: false, vertical: true)
             } else if let note = review.ending?.note {

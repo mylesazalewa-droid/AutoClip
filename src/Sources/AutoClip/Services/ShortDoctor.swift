@@ -72,6 +72,33 @@ struct ShortReview: Codable, Equatable, Identifiable {
 
     var lines: [ReelDraft.Sentence] { ReelDraft.sentences(from: words) }
 
+    /// For a prayer: the line with the closing "Amen", which always stays last.
+    /// An "amen" counts when it's in the last third of the video, or right after "in Jesus' name",
+    /// so a "can I get an amen?" early in a talk doesn't make it a prayer.
+    var amenLine: Int? {
+        let lines = self.lines
+        guard let i = lines.indices.last(where: { ShortReview.saysAmen(lines[$0]) }) else { return nil }
+        let late = lines[i].start >= duration * 0.66
+        let named = [i, i - 1].filter { lines.indices.contains($0) }
+            .contains { ShortDoctor.spokenText(lines[$0]).lowercased().contains("jesus") }
+        return late || named ? i : nil
+    }
+
+    /// Lines that close the prayer, in order: the Amen, and "In Jesus' name" just before it when
+    /// the Amen is said on its own.
+    var prayerClose: [Int] {
+        guard let a = amenLine else { return [] }
+        let lines = self.lines
+        if a > 0, lines[a].words.count <= 3,
+           ShortDoctor.spokenText(lines[a - 1]).lowercased().contains("jesus") { return [a - 1, a] }
+        return [a]
+    }
+
+    static func saysAmen(_ s: ReelDraft.Sentence) -> Bool { s.words.contains { isAmen($0) } }
+    static func isAmen(_ w: Word) -> Bool {
+        w.word.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) == "amen"
+    }
+
     /// True when nothing above the quiet level happens in this stretch.
     func isQuiet(_ from: Double, _ to: Double) -> Bool {
         guard !levels.isEmpty, to > from else { return levels.isEmpty ? false : true }
@@ -101,9 +128,15 @@ enum ShortDoctor {
             list.removeAll { $0 == last }
             list.append(last)
         }
-        if c.useHook, let h = r.hook?.line, !c.dropped.contains(h) {
+        let close = r.prayerClose
+        if c.useHook, let h = r.hook?.line, !c.dropped.contains(h), !close.contains(h) {
             if !c.keepHookInPlace { list.removeAll { $0 == h } }
             list.insert(h, at: 0)
+        }
+        if let amen = close.last {
+            // A prayer always ends on the Amen: anything said after it goes, and the close moves to the end
+            list.removeAll { close.contains($0) || $0 > amen }
+            list.append(contentsOf: close)
         }
         return list
     }
@@ -123,8 +156,12 @@ enum ShortDoctor {
             if let s = start, end > s { out.append(s...end) }
             start = nil
         }
+        let amen = r.amenLine
         for index in order {
-            let spoken = lines[index].words.filter { !cut.contains($0.id) }
+            var spoken = lines[index].words.filter { !cut.contains($0.id) }
+            if index == amen, let last = spoken.lastIndex(where: ShortReview.isAmen) {
+                spoken = Array(spoken[...last])
+            }
             for w in spoken {
                 if let p = previous, start != nil, w.startTime >= p.endTime - 0.01,
                    wordsAdjacent(p, w, in: r.words, cut: cut), (!c.removeSilences || w.startTime - p.endTime <= tightPause || !r.isQuiet(p.endTime, w.startTime)) {
@@ -529,6 +566,8 @@ final class ShortDoctorModel: ObservableObject {
     @Published var status: String?
     @Published var progress = 0.0
     @Published var error: String?
+    @Published var queueDone = 0
+    @Published var queueTotal = 0
     private var job: Task<Void, Never>?
 
     private var dir: URL { AppPaths.folder("Shorts") }
@@ -560,24 +599,40 @@ final class ShortDoctorModel: ObservableObject {
         if currentPath == r.path { currentPath = nil }
     }
 
-    func start(_ url: URL) {
+    func start(_ url: URL) { start([url]) }
+
+    /// Reviews each video in turn. With one video its review opens; with several they're all
+    /// listed under "Your reviews" when done, and any that couldn't be reviewed are named.
+    func start(_ urls: [URL]) {
         error = nil
-        if reviews.contains(where: { $0.path == url.path }) { currentPath = url.path; return }
+        guard job == nil || status == nil else { return }
+        let fresh = urls.filter { u in !reviews.contains { $0.path == u.path } }
+        if fresh.isEmpty, let u = urls.first { currentPath = u.path; return }
         status = "Getting started…"; progress = 0
+        queueDone = 0; queueTotal = fresh.count
         job = Task {
-            do {
-                let r = try await ShortDoctor.review(path: url.path, allowCloud: true) { p, msg in
-                    Task { @MainActor in self.progress = p; self.status = msg }
+            var problems: [String] = []
+            var last: String?
+            for url in fresh {
+                if Task.isCancelled { break }
+                do {
+                    let r = try await ShortDoctor.review(path: url.path, allowCloud: true) { p, msg in
+                        Task { @MainActor in self.progress = p; self.status = msg }
+                    }
+                    try Task.checkCancellation()
+                    save(r)
+                    last = r.path
+                } catch {
+                    if Task.isCancelled || error is CancellationError { break }
+                    problems.append(fresh.count > 1 ? "\(url.lastPathComponent): \(error.localizedDescription)" : error.localizedDescription)
                 }
-                try Task.checkCancellation()
-                save(r)
-                currentPath = r.path
-            } catch {
-                if !Task.isCancelled && !(error is CancellationError) { self.error = error.localizedDescription }
+                queueDone += 1
             }
-            status = nil
+            if fresh.count == 1, let last { currentPath = last }
+            if !problems.isEmpty { self.error = problems.joined(separator: "\n") }
+            status = nil; queueTotal = 0; job = nil
         }
     }
 
-    func cancel() { job?.cancel(); job = nil; status = nil }
+    func cancel() { job?.cancel(); job = nil; status = nil; queueTotal = 0 }
 }

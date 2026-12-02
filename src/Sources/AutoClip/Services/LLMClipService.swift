@@ -556,6 +556,8 @@ Return:
 - "drop": lines that drag or repeat, as [{"line": number, "why": short reason}]. Empty if none.
 - "ending": {"line": number of the best line to finish on or null to leave it, "note": one sentence}.
 
+If the video is a prayer or ends in one, the line with the closing "Amen" must stay the very last line: never move it, drop it or use it as the hook, and put nothing after it.
+
 Respond with ONLY valid JSON, no markdown.
 """
         var lastError: Error = llmError("The review didn't come back. Try again.")
