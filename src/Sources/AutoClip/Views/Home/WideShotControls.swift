@@ -40,7 +40,7 @@ struct WideShotControls: View {
                 }
             }
             if split {
-                Text("The speaker on top, the screen below, while they talk about it.")
+                Text("A close shot of the speaker on top, the speaker and the screen below, while they talk about it.")
                     .font(.ui(size: 11)).foregroundColor(Theme.ink.opacity(0.55))
             } else {
                 slider("Zoom", value: $draft.wideZoom, range: 1...2, left: "Whole picture", right: "Closer",

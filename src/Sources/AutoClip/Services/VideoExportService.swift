@@ -361,7 +361,10 @@ class VideoExportService {
         var split = false
         /// The stage screen at each wide stretch, 0…1 from the top left (the camera may change between them)
         var screens: [CGRect?] = []
+        /// The speaker's face at each wide stretch, 0…1 from the top left (for the close-up on top)
+        var faces: [CGRect?] = []
         func screen(_ k: Int) -> CGRect? { k < screens.count ? screens[k] : screens.last ?? nil }
+        func face(_ k: Int) -> CGRect? { k < faces.count ? faces[k] : nil }
     }
 
     /// The clip's wide look. Finds the screen at each wide stretch when it wasn't marked by hand.
@@ -374,7 +377,72 @@ class VideoExportService {
         } else {
             for (a, _) in spans { screens.append(await ScreenFinder.find(in: clip.sourceVideoPath, around: clip.startTime + a)) }
         }
-        return WideLook(zoom: clip.wideZoom, x: clip.wideX, split: splitPossible && clip.wideSplit == true, screens: screens)
+        let split = splitPossible && clip.wideSplit == true
+        var faces: [CGRect?] = []
+        if split {
+            for (k, (a, b)) in spans.enumerated() {
+                faces.append(speakerFace(in: clip.sourceVideoPath, from: clip.startTime + a, to: clip.startTime + b,
+                                         screen: k < screens.count ? screens[k] : screens.last ?? nil))
+            }
+        }
+        return WideLook(zoom: clip.wideZoom, x: clip.wideX, split: split, screens: screens, faces: faces)
+    }
+
+    /// The speaker's face during a stretch (0…1 from the top left): the biggest face that isn't
+    /// on the screen, averaged over a few frames. nil when no face shows.
+    private func speakerFace(in path: String, from a: Double, to b: Double, screen: CGRect?) -> CGRect? {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: path)))
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 1280, height: 720)
+        var boxes: [CGRect] = []
+        for k in 0..<3 {
+            let t = a + (b - a) * (Double(k) + 0.5) / 3
+            guard let img = try? gen.copyCGImage(at: CMTime(seconds: t, preferredTimescale: 600), actualTime: nil) else { continue }
+            let offScreen = { (f: CGRect) in !(screen?.insetBy(dx: -0.01, dy: -0.01).contains(CGPoint(x: f.midX, y: f.midY)) ?? false) }
+            let faces = detectFacesWithMouths(in: img, minHeight: 0.04)
+                .map { CGRect(x: $0.x - $0.width / 2, y: $0.top, width: $0.width, height: $0.height) }
+                .filter(offScreen)
+            if let f = faces.max(by: { $0.height < $1.height }) { boxes.append(f); continue }
+            // Turned toward the screen, the face often doesn't show: take the head from the body
+            let humans = VNDetectHumanRectanglesRequest()
+            humans.upperBodyOnly = false
+            try? VNImageRequestHandler(cgImage: img, options: [:]).perform([humans])
+            let bodies = (humans.results ?? []).map { h -> CGRect in
+                let r = h.boundingBox
+                return CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
+            }.filter { $0.height > 0.3 && offScreen(CGRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height * 0.2)) }
+            if let body = bodies.max(by: { $0.height < $1.height }) {
+                let h = body.height * 0.13
+                boxes.append(CGRect(x: body.midX - h * 0.45, y: body.minY + h * 0.1, width: h * 0.9, height: h))
+            }
+        }
+        guard !boxes.isEmpty else { return nil }
+        let n = CGFloat(boxes.count)
+        return CGRect(x: boxes.map(\.minX).reduce(0, +) / n, y: boxes.map(\.minY).reduce(0, +) / n,
+                      width: boxes.map(\.width).reduce(0, +) / n, height: boxes.map(\.height).reduce(0, +) / n)
+    }
+
+    /// The top half during split screen moments: a close shot of the speaker, head and shoulders,
+    /// so it doesn't repeat the wider picture below. Falls back to a full-height crop when no face shows.
+    private func speakerCloseup(face: CGRect?, speakerX: Double, videoSize vs: CGSize, renderSize rs: CGSize,
+                                preferredTransform: CGAffineTransform) -> (transform: CGAffineTransform, crop: CGRect) {
+        let halfH = (rs.height / 2).rounded()
+        let aspect = rs.width / halfH
+        var ch = min(vs.height, vs.width / aspect)
+        var cx = CGFloat(speakerX), cy = vs.height / 2
+        if let f = face {
+            // About four face-heights tall, the face a third of the way down
+            ch = min(ch, max(vs.height * 0.4, f.height * vs.height * 4.2))
+            cx = f.midX * vs.width
+            cy = f.midY * vs.height + ch * (0.5 - 0.34)
+        }
+        let cw = ch * aspect
+        let crop = CGRect(x: max(0, min(vs.width - cw, cx - cw / 2)), y: max(0, min(vs.height - ch, cy - ch / 2)), width: cw, height: ch)
+        let s = rs.width / cw
+        let t = preferredTransform
+            .concatenating(CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+            .concatenating(CGAffineTransform(scaleX: s, y: s))
+        return (t, crop)
     }
 
     /// The wide picture, zoomed in by the look's amount. With nothing chosen and the screen found,
@@ -415,11 +483,20 @@ class VideoExportService {
         for (k, (a, b)) in Self.wideSpans(clip).enumerated() {
             guard let r = look.screen(k) else { continue }
             let aspect = rs.width / halfH
-            var cw = r.width * vs.width * 1.06
+            // The screen and the speaker beside it, so it isn't the same picture as the close-up on top
+            var left = r.minX, right = r.maxX, cyN = r.midY
+            if let f = look.face(k) {
+                left = min(left, f.minX - f.width * 1.2); right = max(right, f.maxX + f.width * 1.2)
+                cyN = (r.midY + f.maxY) / 2
+            }
+            var cw = (right - left) * vs.width * 1.06
             var ch = cw / aspect
             if ch > vs.height { ch = vs.height; cw = min(vs.width, ch * aspect) }
-            let cx = r.midX * vs.width, cy = r.midY * vs.height
-            let crop = CGRect(x: max(0, min(vs.width - cw, cx - cw / 2)), y: max(0, min(vs.height - ch, cy - ch / 2)), width: cw, height: ch)
+            let cx = (left + right) / 2 * vs.width, cy = cyN * vs.height
+            // When both don't fit, the whole screen stays in and the speaker is at the edge
+            let m = r.width * vs.width * 0.03
+            let x0 = min(max(cx - cw / 2, r.maxX * vs.width + m - cw), r.minX * vs.width - m)
+            let crop = CGRect(x: max(0, min(vs.width - cw, x0)), y: max(0, min(vs.height - ch, cy - ch / 2)), width: cw, height: ch)
             let s = rs.width / cw
             let t = CGAffineTransform(translationX: -crop.minX, y: -crop.minY)
                 .concatenating(CGAffineTransform(scaleX: s, y: s))
@@ -483,8 +560,8 @@ class VideoExportService {
                 if look?.split == true, screen != nil {
                     cropped = true
                     // The speaker in the top half, held where they stand
-                    let top = splitHalves([samples[i].centerX / videoSize.width], videoSize: videoSize,
-                                          renderSize: renderSize, preferredTransform: preferredTransform)[0]
+                    let top = speakerCloseup(face: look?.face(wideIndex), speakerX: samples[i].centerX, videoSize: videoSize,
+                                             renderSize: renderSize, preferredTransform: preferredTransform)
                     li.setTransform(top.transform, at: tA)
                     li.setCropRectangle(top.crop, at: tA)
                 } else {
@@ -575,6 +652,9 @@ class VideoExportService {
         var x: Double
         var height: Double
         var mouth: Double?
+        /// From the top of the picture, 0…1
+        var top: Double = 0
+        var width: Double = 0
     }
 
     private func detectFacesWithMouths(in image: CGImage, minHeight: Double = 0.07) -> [DetectedFace] {
@@ -590,7 +670,8 @@ class VideoExportService {
                 let ys = lips.map { Double($0.y) }
                 mouth = (ys.max()! - ys.min()!)          // relative to face height
             }
-            return DetectedFace(x: Double(box.midX), height: Double(box.height), mouth: mouth)
+            return DetectedFace(x: Double(box.midX), height: Double(box.height), mouth: mouth,
+                                top: 1 - Double(box.maxY), width: Double(box.width))
         }
     }
 
