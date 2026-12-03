@@ -433,7 +433,8 @@ class VideoExportService {
         if let f = face {
             // About four face-heights tall, the face a third of the way down
             ch = min(ch, max(vs.height * 0.4, f.height * vs.height * 4.2))
-            cx = f.midX * vs.width
+            // Follow the tracking, unless it has wandered off the speaker (no face found, a fixed crop)
+            cx = abs(CGFloat(speakerX) - f.midX * vs.width) < vs.width * 0.3 ? CGFloat(speakerX) : f.midX * vs.width
             cy = f.midY * vs.height + ch * (0.5 - 0.34)
         }
         let cw = ch * aspect
@@ -520,7 +521,9 @@ class VideoExportService {
 
     /// Works a clip's wide-shot stretches into its framing samples: a cut to wide where each
     /// starts, and a cut back to wherever the speaker is when it ends. Pure, so it can be tested.
-    static func addingWide(_ samples: [FaceSample], clip: Clip, fallbackX: Double) -> [FaceSample] {
+    /// `follow`: keep following the speaker through the stretches (split screen, where the top half
+    /// is a close shot of them).
+    static func addingWide(_ samples: [FaceSample], clip: Clip, fallbackX: Double, follow: Bool = false) -> [FaceSample] {
         let length = clip.endTime - clip.startTime
         let windows = wideSpans(clip)
         guard !windows.isEmpty else { return samples }
@@ -532,6 +535,11 @@ class VideoExportService {
         var out = base.filter { s in !windows.contains { s.time >= $0.0 && s.time < $0.1 } }
         for (a, b) in windows {
             out.append(FaceSample(time: a, centerX: x(at: a), cut: true, wide: true))
+            if follow {
+                for s in base where s.time > a + 0.01 && s.time < b {
+                    out.append(FaceSample(time: s.time, centerX: s.centerX, cut: false, wide: true))
+                }
+            }
             if b < length - 0.05 { out.append(FaceSample(time: b, centerX: x(at: b), cut: true)) }
         }
         return out.sorted { $0.time < $1.time }
@@ -555,13 +563,27 @@ class VideoExportService {
             let tA = at(samples[i].time)
             guard CMTimeCompare(tA, end) < 0 else { break }
             if samples[i].wide {
-                wideIndex += 1
+                // A new stretch starts with a cut; samples after it inside the stretch follow the speaker
+                if samples[i].cut || i == 0 || !samples[i - 1].wide { wideIndex += 1 }
+                else if look?.split != true { continue }
                 let screen = look?.screen(wideIndex)
                 if look?.split == true, screen != nil {
                     cropped = true
-                    // The speaker in the top half, held where they stand
-                    let top = speakerCloseup(face: look?.face(wideIndex), speakerX: samples[i].centerX, videoSize: videoSize,
+                    // The speaker in the top half, a close shot that follows them
+                    let face = look?.face(wideIndex)
+                    let top = speakerCloseup(face: face, speakerX: samples[i].centerX, videoSize: videoSize,
                                              renderSize: renderSize, preferredTransform: preferredTransform)
+                    if i + 1 < samples.count, samples[i + 1].wide, !samples[i + 1].cut {
+                        let tB = at(samples[i + 1].time)
+                        if CMTimeCompare(tB, tA) > 0 {
+                            let next = speakerCloseup(face: face, speakerX: samples[i + 1].centerX, videoSize: videoSize,
+                                                      renderSize: renderSize, preferredTransform: preferredTransform)
+                            let range = CMTimeRange(start: tA, end: tB)
+                            li.setTransformRamp(fromStart: top.transform, toEnd: next.transform, timeRange: range)
+                            li.setCropRectangleRamp(fromStartCropRectangle: top.crop, toEndCropRectangle: next.crop, timeRange: range)
+                            continue
+                        }
+                    }
                     li.setTransform(top.transform, at: tA)
                     li.setCropRectangle(top.crop, at: tA)
                 } else {
@@ -907,7 +929,7 @@ class VideoExportService {
                                                 careful: clip.carefulFraming ?? false, followX: clip.trackX, followT: clip.trackT)
                     if samples.isEmpty { samples = [FaceSample(time: 0, centerX: vs.width / 2)] }
                 }
-                applyFaceTrack(Self.addingWide(samples, clip: clip, fallbackX: clip.frameX.map { $0 * vs.width } ?? vs.width / 2),
+                applyFaceTrack(Self.addingWide(samples, clip: clip, fallbackX: clip.frameX.map { $0 * vs.width } ?? vs.width / 2, follow: look?.split == true),
                                to: li, base: seg.start, end: seg.end, videoSize: vs,
                                renderSize: renderSize, preferredTransform: pt, look: look)
                 if let look, look.split, look.screens.contains(where: { $0 != nil }), let splitTrack {
@@ -1915,7 +1937,7 @@ class VideoExportService {
                                                     careful: clip.carefulFraming ?? false, followX: clip.trackX, followT: clip.trackT)
                         if samples.isEmpty { samples = [FaceSample(time: 0, centerX: clipVideoSize.width / 2)] }
                     }
-                    applyFaceTrack(Self.addingWide(samples, clip: clip, fallbackX: clip.frameX.map { $0 * clipVideoSize.width } ?? clipVideoSize.width / 2),
+                    applyFaceTrack(Self.addingWide(samples, clip: clip, fallbackX: clip.frameX.map { $0 * clipVideoSize.width } ?? clipVideoSize.width / 2, follow: look?.split == true),
                                    to: li, base: segStart, end: segRange.end,
                                    videoSize: clipVideoSize, renderSize: renderSize, preferredTransform: clipTransform, look: look)
                     if let look, look.split, look.screens.contains(where: { $0 != nil }), let second = compVideo2 {

@@ -27,6 +27,16 @@ struct ReelDraft: Identifiable, Codable, Equatable {
             if i > 0 { return max(words[i].startTime - 0.03, words[i - 1].endTime) }
             return words[i].startTime - 0.1
         }
+        /// startBase, kept clear of the word said just before (from the whole transcript)
+        func startBase(in path: String) -> Double {
+            guard let w = words.first(where: { !isCut($0) }), w.id == words.first?.id else { return startBase }
+            return SpokenWords.padStart(w, pad: 0.1, path: path)
+        }
+        /// endBase, kept clear of the word said just after (from the whole transcript)
+        func endBase(in path: String) -> Double {
+            guard let w = words.last(where: { !isCut($0) }), w.id == words.last?.id else { return endBase }
+            return SpokenWords.padEnd(w, pad: 0.25, path: path)
+        }
         /// Where this sentence's clip ends with no nudge
         var endBase: Double {
             guard let i = words.lastIndex(where: { !isCut($0) }) else { return end }
@@ -302,11 +312,11 @@ struct ReelDraft: Identifiable, Codable, Equatable {
                       let (last, lastS, _, lastIsSentEnd) = cur.last else { return }
                 var start: Double
                 if let cut = cutBefore { start = max(first.startTime - 0.03, cut.endTime) }
-                else { start = first.startTime - (pauseBefore ? 0.08 : 0.1) }
+                else { start = SpokenWords.padStart(first, pad: pauseBefore ? 0.08 : 0.1, path: piece.sourceVideoPath) }
                 if firstIsSentStart { start += firstS.startNudge ?? 0 }
                 var end: Double
                 if let cut = cutAfter { end = min(last.endTime + 0.05, cut.startTime) }
-                else { end = last.endTime + (pauseAfter ? 0.14 : 0.25) }
+                else { end = SpokenWords.padEnd(last, pad: pauseAfter ? 0.14 : 0.25, path: piece.sourceVideoPath) }
                 if lastIsSentEnd { end += lastS.endNudge ?? 0 }
                 // However far it's nudged, the start stops at the last word, so a run can't vanish
                 start = max(0, min(start, last.startTime)); end = max(start + 0.15, end)
@@ -543,5 +553,44 @@ enum ReelExportLocation {
     static func fileURL(in folder: URL, title: String) -> URL {
         let safe = title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         return folder.appendingPathComponent(String(safe.prefix(80)) + ".mp4")
+    }
+}
+
+
+/// Every word said in a video, so the padding around a cut never takes in the start of the
+/// next sentence (or the end of the one before). Read once per video and kept.
+enum SpokenWords {
+    private static var cache: [String: [Word]] = [:]
+    private static let lock = NSLock()
+
+    static func words(_ path: String) -> [Word] {
+        lock.lock(); defer { lock.unlock() }
+        if let hit = cache[path] { return hit }
+        let w = (TranscriptCache.load(for: path) ?? []).sorted { $0.startTime < $1.startTime }
+        cache[path] = w
+        return w
+    }
+
+    /// Where a clip starting at `w` begins: `pad` early, but not into the word before.
+    static func padStart(_ w: Word, pad: Double, path: String) -> Double {
+        let start = w.startTime - pad
+        let all = words(path)
+        // Last word that starts before this one
+        var lo = 0, hi = all.count
+        while lo < hi { let m = (lo + hi) / 2; if all[m].startTime < w.startTime - 0.001 { lo = m + 1 } else { hi = m } }
+        guard lo > 0, all[lo - 1].endTime > start else { return start }
+        let prev = all[lo - 1]
+        return max(start, min(prev.endTime + 0.02, w.startTime - 0.02))
+    }
+
+    /// Where a clip ending at `w` stops: `pad` late, but not into the word after.
+    static func padEnd(_ w: Word, pad: Double, path: String) -> Double {
+        let end = w.endTime + pad
+        let all = words(path)
+        // First word that starts after this one
+        var lo = 0, hi = all.count
+        while lo < hi { let m = (lo + hi) / 2; if all[m].startTime <= w.startTime + 0.001 { lo = m + 1 } else { hi = m } }
+        guard lo < all.count, all[lo].startTime < end else { return end }
+        return min(end, max(all[lo].startTime - 0.02, w.endTime + 0.04))
     }
 }

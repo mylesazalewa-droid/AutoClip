@@ -2033,12 +2033,12 @@ struct ReelEditorView: View {
                     .foregroundColor(Theme.ink.opacity(0.55))
                 Text("drag the handle").font(.ui(size: 11)).foregroundColor(Theme.ink.opacity(0.55))
                 Spacer(minLength: 0)
-                nudgeButton("−0.1", i, j, isStart, -0.1)
+                nudgeButton("−0.05", i, j, isStart, -0.05)
                 Text(value == 0 ? "0.0s" : String(format: "%+.2fs", value))
                     .font(.ui(size: 11.5, design: .monospaced))
                     .foregroundColor(value == 0 ? Theme.ink.opacity(0.4) : gold)
                     .frame(width: 48)
-                nudgeButton("+0.1", i, j, isStart, 0.1)
+                nudgeButton("+0.05", i, j, isStart, 0.05)
                 if value != 0 {
                     Button("Reset") { setNudge(i, j, isStart, nil) }
                         .buttonStyle(.plain).font(.ui(size: 11.5)).foregroundColor(Theme.ink.opacity(0.55))
@@ -2047,7 +2047,7 @@ struct ReelEditorView: View {
                     .buttonStyle(.plain).font(.ui(size: 12)).foregroundColor(Theme.ink.opacity(0.55))
                     .help("Play across this cut")
             }
-            CutTrimmer(path: draft.pieces[i].sourceVideoPath, base: isStart ? s.startBase : s.endBase, isStart: isStart, value: value,
+            CutTrimmer(path: draft.pieces[i].sourceVideoPath, base: isStart ? s.startBase(in: draft.pieces[i].sourceVideoPath) : s.endBase(in: draft.pieces[i].sourceVideoPath), isStart: isStart, value: value,
                        sentenceWords: s.words, cutIDs: Set(s.cutWordIDs ?? [])) { v in
                 setNudge(i, j, isStart, v == 0 ? nil : v)
                 audition(i, j, isStart)
