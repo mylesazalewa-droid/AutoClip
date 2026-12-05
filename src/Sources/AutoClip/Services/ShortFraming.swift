@@ -75,9 +75,14 @@ extension ShortDoctor {
         let source = CGSize(width: abs(box.width), height: abs(box.height))
         let oriented = transform.concatenating(.init(translationX: -box.minX, y: -box.minY))
         var render = source
+        // The part of the landscape picture that's shown, and how much it's scaled up to fill a
+        // full 1080×1920 Shorts frame
+        var cropW = source.width
+        var scale: CGFloat = 1
         if vertical {
-            let w = (source.height * 9 / 16 / 2).rounded() * 2
-            render = CGSize(width: min(source.width, w), height: source.height)
+            cropW = min(source.width, source.height * 9 / 16)
+            render = CGSize(width: 1080, height: 1920)
+            scale = render.height / source.height
         }
         let faces = r.faceTrack
         let list = ranges(r)
@@ -87,8 +92,8 @@ extension ShortDoctor {
             let fx = faces.map { $0.at(s) * source.width } ?? source.width / 2
             var t = oriented
             if vertical {
-                let left = max(0, min(source.width - render.width, fx - render.width / 2))
-                t = t.concatenating(.init(translationX: -left, y: 0))
+                let left = max(0, min(source.width - cropW, fx - cropW / 2))
+                t = t.concatenating(.init(translationX: -left, y: 0)).concatenating(.init(scaleX: scale, y: scale))
             }
             if zoomed {
                 // Close in around the speaker: scaling up about a point inside the frame keeps it filled

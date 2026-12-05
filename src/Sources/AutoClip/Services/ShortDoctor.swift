@@ -83,9 +83,16 @@ struct ShortReview: Codable, Equatable, Identifiable {
 
     /// Vertical or square: the shapes YouTube shows in the Shorts feed
     var isShortShape: Bool { (aspect ?? 9.0 / 16) <= 1.05 }
-    /// A long-form video: landscape and over 3 minutes, or anything over 10 minutes. These keep
-    /// their order and get a cold open (the hook played first, then the video from the top).
-    var isLongForm: Bool { duration > 600 || (!isShortShape && duration > 180) }
+    /// What it's being made into: "short", "long", or nil to decide from its length and shape
+    var goal: String?
+    /// A long-form video: landscape and over 3 minutes, or anything over 10 minutes, unless the
+    /// editor said otherwise. These keep their order and get a cold open (the hook played first,
+    /// then the video from the top).
+    var isLongForm: Bool {
+        if goal == "long" { return true }
+        if goal == "short" { return false }
+        return duration > 600 || (!isShortShape && duration > 180)
+    }
 
     struct Hook: Codable, Equatable {
         var line: Int
@@ -341,7 +348,7 @@ enum ShortDoctor {
 
     // MARK: Reviewing
 
-    static func review(path: String, allowCloud: Bool, progress: @escaping (Double, String) -> Void) async throws -> ShortReview {
+    static func review(path: String, allowCloud: Bool, goal: String? = nil, progress: @escaping (Double, String) -> Void) async throws -> ShortReview {
         let url = URL(fileURLWithPath: path)
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
@@ -351,6 +358,7 @@ enum ShortDoctor {
         let words = try await TranscriptCache.transcript(for: path) { _ in }
         guard words.count >= 4 else { throw fail("No speech found. This looks at what's said, so it needs someone talking.") }
         var r = ShortReview(path: path, title: YTDLP.title(fromFile: url), duration: duration, words: words)
+        r.goal = goal
         if let track = try? await asset.loadTracks(withMediaType: .video).first,
            let size = try? await track.load(.naturalSize), let t = try? await track.load(.preferredTransform) {
             let box = CGRect(origin: .zero, size: size).applying(t)
@@ -807,6 +815,12 @@ final class ShortDoctorModel: ObservableObject {
     @Published var queueDone = 0
     @Published var queueTotal = 0
     private var job: Task<Void, Never>?
+    // Export all
+    @Published var exportStatus: String?
+    @Published var exportProgress = 0.0
+    @Published var exported: [URL] = []
+    @Published var exportError: String?
+    var exportJob: Task<Void, Never>?
 
     private var dir: URL { AppPaths.folder("Shorts") }
     private func file(_ path: String) -> URL {
@@ -854,7 +868,8 @@ final class ShortDoctorModel: ObservableObject {
             for url in fresh {
                 if Task.isCancelled { break }
                 do {
-                    let r = try await ShortDoctor.review(path: url.path, allowCloud: true) { p, msg in
+                    let goal = UserDefaults.standard.string(forKey: "improve_goal").flatMap { $0 == "auto" ? nil : $0 }
+                    let r = try await ShortDoctor.review(path: url.path, allowCloud: true, goal: goal) { p, msg in
                         Task { @MainActor in self.progress = p; self.status = msg }
                     }
                     try Task.checkCancellation()

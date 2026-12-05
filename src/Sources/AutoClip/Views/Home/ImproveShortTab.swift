@@ -9,6 +9,7 @@ struct ImproveShortTab: View {
     @State private var dropping = false
     @State private var confirmDelete: ShortReview?
     @AppStorage("improve_mode") private var mode = "video"
+    @AppStorage("improve_goal") private var goal = "auto"
     @State private var link = ""
     @State private var ytStatus: String?
     @State private var ytError: String?
@@ -67,6 +68,14 @@ struct ImproveShortTab: View {
                     group.notify(queue: .main) { model.start(urls.keys.sorted().compactMap { urls[$0] }) }
                     return true
                 }
+                HStack(spacing: 10) {
+                    Text("Making").font(.ui(size: 13, weight: .semibold)).foregroundColor(Theme.cream)
+                    PillTabs(selection: $goal, items: [("auto", "Decide for me"), ("short", "YouTube Shorts"), ("long", "Long-form")], compact: true)
+                    Text(goal == "short" ? "Vertical, 3 minutes or less, opening on the strongest hook."
+                         : goal == "long" ? "Keeps its order and opens on a cold-open hook."
+                         : "Shorts for vertical or short videos, long-form for longer landscape ones.")
+                        .font(.ui(size: 12)).foregroundColor(Theme.muted)
+                }
                 HStack(spacing: 8) {
                     Image(systemName: "link").foregroundColor(Theme.sand)
                     TextField("Or paste a YouTube or Shorts link", text: $link).textFieldStyle(.roundedBorder).frame(maxWidth: 420)
@@ -82,7 +91,16 @@ struct ImproveShortTab: View {
                 Text("Works best on someone talking to camera, from the version without music or captions. On-screen text and music can't be separated once they're in the video.")
                     .font(.ui(size: 13)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 if !model.reviews.isEmpty {
-                    SectionTitle(title: "Your reviews", count: model.reviews.count)
+                    HStack(alignment: .firstTextBaseline) {
+                        SectionTitle(title: "Your reviews", count: model.reviews.count)
+                        Spacer()
+                        Button { model.exportAll(model.reviews.map { r in (r, ShortDoctor.exportLabel(r, version: r.versionShown.flatMap { r.versions?[safe: $0]?.name })) }) } label: {
+                            Label("Export all (\(model.reviews.count))", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .buttonStyle(SecondaryButtonStyle(compact: true)).disabled(model.exportStatus != nil)
+                        .help("Saves each video's edit as it stands into your export folder, with its title, description and hashtags beside it")
+                    }
+                    ExportBar()
                     ForEach(model.reviews) { r in row(r) }
                 }
                 ImproveExamples()
@@ -206,7 +224,7 @@ private struct ShortReviewPage: View {
                 review.picture = picture
             }
         }
-        .task(id: review.path) {
+        .task(id: "\(review.path)|\(review.isLongForm)") {
             canMakeVersions = await ShortDoctor.canMakeVersions(review)
             // Reviews from before the speaker was tracked
             if !review.isLongForm, review.faceTrack == nil, let track = await FaceTrack.find(path: review.path, duration: review.duration) {
@@ -348,7 +366,19 @@ private struct ShortReviewPage: View {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }.buttonStyle(SecondaryButtonStyle())
                     }
                 }
+                HStack(spacing: 8) {
+                    Button { model.exportAll([(review, ShortDoctor.exportLabel(review, version: review.versionShown.flatMap { review.versions?[safe: $0]?.name }))]) } label: {
+                        Label("Export to folder", systemImage: "folder")
+                    }
+                    .buttonStyle(SecondaryButtonStyle(compact: true)).disabled(ranges.isEmpty || model.exportStatus != nil)
+                    .help("Saves this edit into your export folder, with a title, description and hashtags beside it")
+                    if let versions = review.versions, versions.count > 1 {
+                        Button { exportVersions() } label: { Label("Export all \(versions.count) versions", systemImage: "square.stack.3d.up") }
+                            .buttonStyle(SecondaryButtonStyle(compact: true)).disabled(model.exportStatus != nil)
+                    }
+                }
             }
+            ExportBar()
             Button { announce() } label: { Label(results.latest(forVideo: review.path) == nil ? "Posted it? Add results" : "Update results", systemImage: "chart.line.uptrend.xyaxis") }
                 .buttonStyle(SecondaryButtonStyle(compact: true))
             if let saveError { Text(saveError).font(.ui(size: 12)).foregroundColor(Theme.danger).fixedSize(horizontal: false, vertical: true) }
@@ -487,6 +517,16 @@ private struct ShortReviewPage: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.line, lineWidth: 1))
     }
 
+    private func exportVersions() {
+        guard let versions = review.versions else { return }
+        let items = versions.indices.map { i -> (review: ShortReview, label: String) in
+            var r = review
+            r.show(i)
+            return (r, ShortDoctor.exportLabel(r, version: versions[i].name))
+        }
+        model.exportAll(items)
+    }
+
     private func makeVersions() {
         makingVersions = true; versionError = nil
         let r = review
@@ -520,6 +560,9 @@ private struct ShortReviewPage: View {
                 Image(systemName: "play.rectangle.fill").foregroundColor(Theme.sand)
                 Text(review.isLongForm ? "Ready for YouTube" : "Ready for YouTube Shorts").font(.ui(size: 14, weight: .semibold)).foregroundColor(Theme.cream)
                 Spacer()
+                PillTabs(selection: Binding(get: { review.isLongForm ? "long" : "short" }, set: { g in
+                    preview { review.goal = g; ShortDoctor.setOpeningDefaults(&review) }
+                }), items: [("short", "Short"), ("long", "Long-form")], compact: true)
                 let failing = checks.filter { $0.ok == false }.count
                 Text(failing == 0 ? "All set" : "\(failing) to fix").font(.ui(size: 12, weight: .medium))
                     .foregroundColor(failing == 0 ? Theme.good : Theme.warn)
@@ -726,5 +769,36 @@ struct ImproveExamples: View {
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.surface))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.line))
+    }
+}
+
+
+/// Where finished videos go, and how saving them is going
+struct ExportBar: View {
+    @ObservedObject private var model = ShortDoctorModel.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let status = model.exportStatus {
+                HStack(spacing: 10) {
+                    ProgressView(value: model.exportProgress).tint(Theme.action).frame(maxWidth: 260)
+                    Text(status).font(.ui(size: 12)).foregroundColor(Theme.muted)
+                    Button("Cancel") { model.cancelExport() }.controlSize(.small)
+                }
+            } else if !model.exported.isEmpty {
+                HStack(spacing: 10) {
+                    Label(model.exported.count == 1 ? "Saved, with its title and hashtags" : "Saved \(model.exported.count) videos, each with its title and hashtags",
+                          systemImage: "checkmark.circle.fill").font(.ui(size: 12.5)).foregroundColor(Theme.good)
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(model.exported) }.buttonStyle(SecondaryButtonStyle(compact: true))
+                }
+            }
+            if let e = model.exportError { Text(e).font(.ui(size: 12)).foregroundColor(Theme.danger).fixedSize(horizontal: false, vertical: true) }
+            HStack(spacing: 6) {
+                Image(systemName: "folder").font(.ui(size: 11)).foregroundColor(Theme.faint)
+                Text(model.exportFolder.map { "Export folder: \($0.lastPathComponent)" } ?? "Export folder: chosen the first time you export")
+                    .font(.ui(size: 11.5)).foregroundColor(Theme.faint).lineLimit(1)
+                Button("Change") { model.chooseExportFolder() }.buttonStyle(.plain).font(.ui(size: 11.5)).foregroundColor(Theme.sand)
+            }
+        }
     }
 }
