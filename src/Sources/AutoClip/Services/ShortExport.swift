@@ -18,9 +18,9 @@ extension ShortDoctor {
 
     /// A title, description and hashtags for each video: from AI when it's there, otherwise a
     /// starting point to finish by hand.
-    static func postCopy(_ items: [(review: ShortReview, label: String)]) async -> [ReelDraft.SEO] {
+    static func postCopy(_ items: [(review: ShortReview, label: String)], allowCloud: Bool = true) async -> [ReelDraft.SEO] {
         let provider = LLMClipService.chosenProvider
-        let key = await LLMClipService.shared.loadAPIKey(for: provider) ?? ""
+        let key = allowCloud ? (await LLMClipService.shared.loadAPIKey(for: provider) ?? "") : ""
         let fallback = items.map { item -> ReelDraft.SEO in
             .init(title: item.review.title, description: item.review.hook.map { "“\(spokenText(item.review.lines[$0.line]))”" } ?? "",
                   hashtags: [], hookText: item.review.choices.useHookText ? item.review.choices.hookText : "")

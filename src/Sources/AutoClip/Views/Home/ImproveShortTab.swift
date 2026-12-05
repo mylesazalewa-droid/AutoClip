@@ -88,6 +88,7 @@ struct ImproveShortTab: View {
                 if let e = model.error {
                     Text(e).font(.ui(size: 13)).foregroundColor(Theme.danger).fixedSize(horizontal: false, vertical: true)
                 }
+                PhoneInboxCard()
                 Text("Works best on someone talking to camera, from the version without music or captions. On-screen text and music can't be separated once they're in the video.")
                     .font(.ui(size: 13)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 if !model.reviews.isEmpty {

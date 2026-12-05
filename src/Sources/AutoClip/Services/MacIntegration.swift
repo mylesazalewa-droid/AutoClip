@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in
             DockStatus.shared.start()
             ReviewStore.shared.startIfNeeded()
+            PhoneInbox.shared.start()
             ModelDownloader.shared.startIfNeeded()
             Task { await WhatsNew.shared.check() }
             Task.detached { await LLMClipService.refreshTrialAI() }
