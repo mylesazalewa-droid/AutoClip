@@ -539,7 +539,7 @@ Respond with ONLY valid JSON, no markdown:
 
     /// Reviews a finished short. With no key, it runs on this Mac's on-device AI.
     func shortReview(lines: [(index: Int, start: Double, text: String)], duration: Double, longForm: Bool = false,
-                     provider: AIProvider, apiKey: String) async throws -> ShortIdea {
+                     avoid: [Int] = [], provider: AIProvider, apiKey: String) async throws -> ShortIdea {
         let script = lines.map { "[\($0.index)] \(Int($0.start))s: \($0.text)" }.joined(separator: "\n")
         let intro = longForm ? """
 You are an expert YouTube editor. This is the transcript of a finished \(Int(duration / 60))-minute long-form video, one numbered line per sentence. Viewers decide in the first 3–5 seconds whether to stay, so find the moment to play first as a cold open: the one line from anywhere in the video that makes people need to keep watching. The video then plays from the top in its own order. You can't add words anyone didn't say. Don't reorder: "order" must be []. Only "drop" lines that clearly drag (a tangent, a repeated point, housekeeping), and keep the speaker's meaning.
@@ -561,7 +561,7 @@ Return:
 - "drop": lines that drag or repeat, as [{"line": number, "why": short reason}]. Empty if none.
 - "ending": {"line": number of the best line to finish on or null to leave it, "note": one sentence}.
 
-If the video is a prayer or ends in one, the line with the closing "Amen" must stay the very last line: never move it, drop it or use it as the hook, and put nothing after it.
+If the video is a prayer or ends in one, the line with the closing "Amen" must stay the very last line: never move it, drop it or use it as the hook, and put nothing after it.\(avoid.isEmpty ? "" : "\n\nThe editor has seen openings on lines \(avoid.map(String.init).joined(separator: ", ")) and wants a fresh take: open on a different line, and try a different order.")
 
 Respond with ONLY valid JSON, no markdown.
 """
@@ -586,13 +586,21 @@ Respond with ONLY valid JSON, no markdown.
         var loop = false
     }
 
-    func shortVersions(lines: [(index: Int, start: Double, text: String)], duration: Double, longForm: Bool,
-                       avoid: [String], provider: AIProvider, apiKey: String) async throws -> [ShortVersionIdea] {
-        let script = lines.map { "[\($0.index)] \(Int($0.start))s: \($0.text)" }.joined(separator: "\n")
+    func shortVersions(lines: [(index: Int, start: Double, text: String)], seconds: [Double] = [], duration: Double, longForm: Bool,
+                       target: Double? = nil, avoid: [String], provider: AIProvider, apiKey: String) async throws -> [ShortVersionIdea] {
+        // Each line with how long it runs, so the edits can be sized to the target
+        let script = lines.map { l in
+            let len = l.index < seconds.count ? String(format: " (%.0fs long)", seconds[l.index]) : ""
+            return "[\(l.index)] \(Int(l.start))s\(len): \(l.text)"
+        }.joined(separator: "\n")
+        let aim = target.map { t -> String in
+            let t = min(t, longForm ? t : 180)
+            return " Each edit must run about \(Int(t.rounded())) seconds (between \(Int((t * 0.85).rounded())) and \(Int(min(longForm ? t * 1.1 : 180, t * 1.1).rounded()))): add up the line lengths and keep enough lines to get there. Don't make them short for the sake of it."
+        } ?? ""
         let task = longForm ? """
 This is the transcript of a finished \(Int(duration / 60))-minute long-form YouTube video, one numbered line per sentence. Make 3 different cold opens: for each, the one line from anywhere in the video to play first, before the video plays from the top. "order" must be [] and "ending" null. "drop" only lines that clearly drag.
 """ : """
-This is the transcript of a finished \(Int(duration))-second short, one numbered line per sentence. Make 3 complete, different edits of it. Each can open on any line (often the best hook is in the middle), reorder lines, and drop lines that drag.\(duration > 180 ? " Each edit must come in under 180 seconds." : "")
+This is the transcript of a finished \(Int(duration))-second short, one numbered line per sentence. Make 3 complete, different edits of it. Each can open on any line (often the best hook is in the middle), reorder lines, and drop lines that drag.\(aim.isEmpty && duration > 180 ? " Each edit must come in under 180 seconds." : aim)
 """
         let prompt = """
 You are an editor of viral YouTube Shorts. \(task) You can only use lines that were said: no new words.

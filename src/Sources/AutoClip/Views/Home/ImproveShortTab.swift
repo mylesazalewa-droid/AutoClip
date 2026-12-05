@@ -184,6 +184,7 @@ private struct ShortReviewPage: View {
     @State private var posting: PostedShort?
     @ObservedObject private var results = ShortResultsStore.shared
     @State private var makingVersions = false
+    @AppStorage("improve_version_length") private var versionLength = "full"
     @State private var versionError: String?
     @State private var canMakeVersions = true
     private let gold = Theme.sand
@@ -425,7 +426,16 @@ private struct ShortReviewPage: View {
                 score("Clarity", review.clarityScore, after: nil, why: "How easy the message is to follow. An opinion from \(engineName), not a measurement.")
                 score("Ending", review.endingScore, after: nil, why: "Whether it finishes strongly. An opinion from \(engineName), not a measurement.")
             }
-            Text("Reviewed by \(engineName).").font(.ui(size: 11.5)).foregroundColor(Theme.faint)
+            HStack(spacing: 10) {
+                Text("Reviewed by \(engineName).").font(.ui(size: 11.5)).foregroundColor(Theme.faint)
+                Button { model.start([URL(fileURLWithPath: review.path)]) } label: { Label("Review again", systemImage: "arrow.clockwise") }
+                    .buttonStyle(SecondaryButtonStyle(compact: true)).disabled(model.status != nil)
+                    .help("A fresh take with a different opening and order. This edit stays as a version you can go back to.")
+                if model.status != nil, model.queueTotal > 0 {
+                    ProgressView(value: model.progress).frame(width: 90)
+                    Text(model.status ?? "").font(.ui(size: 11.5)).foregroundColor(Theme.muted).lineLimit(1)
+                }
+            }
         }
         .padding(18).frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface))
@@ -483,6 +493,14 @@ private struct ShortReviewPage: View {
                  ? "AI picks three different cold opens, each a different kind of hook from somewhere in the video. Switch between them to compare."
                  : "AI makes three complete edits, each opening a different way (a bold claim, a question, the story or the payoff first), with its own order, cuts and ending. Switch between them to compare.")
                 .font(.ui(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            if !review.isLongForm {
+                HStack(spacing: 8) {
+                    Text("Length").font(.ui(size: 12, weight: .semibold)).foregroundColor(Theme.muted)
+                    PillTabs(selection: $versionLength, items: [("full", "Full"), ("60", "About 1 min"), ("90", "1:30"), ("120", "2 min"), ("180", "Up to 3 min")], compact: true)
+                }
+                Text(versionLength == "full" ? "Keeps nearly everything said, cutting only what drags." : "Each version is cut to about this length.")
+                    .font(.ui(size: 11.5)).foregroundColor(Theme.faint)
+            }
             if !canMakeVersions {
                 Text("Needs AI: add a key in Settings → AI, or turn on on-device AI.").font(.ui(size: 12)).foregroundColor(Theme.warn)
             }
@@ -492,7 +510,7 @@ private struct ShortReviewPage: View {
                         ForEach(versions.indices, id: \.self) { i in
                             let on = review.versionShown == i
                             Button { preview { review.show(i) } } label: {
-                                Text(versions[i].name).font(.ui(size: 12, weight: on ? .semibold : .regular))
+                                Text("\(versions[i].name) · \(assessTime(ShortDoctor.length(of: versions[i], in: review)))").font(.ui(size: 12, weight: on ? .semibold : .regular))
                                     .padding(.horizontal, 10).padding(.vertical, 5)
                                     .background(Capsule().fill(on ? Theme.sand.opacity(0.22) : Theme.ink.opacity(0.06)))
                                     .foregroundColor(on ? Theme.cream : Theme.text)
@@ -530,9 +548,10 @@ private struct ShortReviewPage: View {
     private func makeVersions() {
         makingVersions = true; versionError = nil
         let r = review
+        let target = Double(versionLength)
         Task {
             do {
-                let made = try await ShortDoctor.makeVersions(r)
+                let made = try await ShortDoctor.makeVersions(r, length: target)
                 preview { review = made }
             } catch {
                 versionError = error.localizedDescription

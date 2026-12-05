@@ -348,7 +348,7 @@ enum ShortDoctor {
 
     // MARK: Reviewing
 
-    static func review(path: String, allowCloud: Bool, goal: String? = nil, progress: @escaping (Double, String) -> Void) async throws -> ShortReview {
+    static func review(path: String, allowCloud: Bool, goal: String? = nil, previous: ShortReview? = nil, progress: @escaping (Double, String) -> Void) async throws -> ShortReview {
         let url = URL(fileURLWithPath: path)
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
@@ -393,13 +393,28 @@ enum ShortDoctor {
         if !key.isEmpty || local {
             do {
                 let long = r.isLongForm
+                // Reviewing again: ask for a different opening than the ones already tried
+                let tried = previous.map { p in
+                    ([p.hook?.line] + (p.versions ?? []).map { $0.hook?.line }).compactMap { $0 }
+                } ?? []
                 let idea = try await CostTag.$video.withValue(r.title) {
-                    try await LLMClipService.shared.shortReview(lines: plain, duration: duration, longForm: long, provider: provider, apiKey: key)
+                    try await LLMClipService.shared.shortReview(lines: plain, duration: duration, longForm: long, avoid: Array(Set(tried)).sorted(),
+                                                                provider: provider, apiKey: key)
                 }
                 apply(idea, to: &r, engine: key.isEmpty ? "local" : "cloud")
             } catch {
                 if key.isEmpty == false { throw error }   // a cloud failure should be seen; local just falls back to the rules
             }
+        }
+        if let p = previous, p.words.map(\.id) == r.words.map(\.id) || p.lines.count == r.lines.count {
+            // The earlier edits stay, as versions to go back to
+            var earlier = p.versions ?? [p.currentVersion]
+            if p.versions == nil { earlier[0].name = "Earlier review" }
+            var fresh = r.currentVersion
+            fresh.name = "New review"
+            r.versions = earlier + [fresh]
+            r.versionShown = r.versions!.count - 1
+            r.goal = r.goal ?? p.goal
         }
         progress(1, "Done")
         return r
@@ -528,14 +543,22 @@ enum ShortDoctor {
 
     /// Asks the AI for three more edits, each opening a different way, and shows the first of them.
     /// The edit as it was is kept as the first version, so it's always there to go back to.
-    static func makeVersions(_ r: ShortReview) async throws -> ShortReview {
+    static func makeVersions(_ r: ShortReview, length target: Double? = nil) async throws -> ShortReview {
         var r = r
         let provider = LLMClipService.chosenProvider
         let key = await LLMClipService.shared.loadAPIKey(for: provider) ?? ""
         let plain = r.lines.enumerated().map { (index: $0, start: $1.start, text: spokenText($1)) }
+        let seconds = r.lines.map { $0.end - $0.start }
+        // The length to aim for: what was chosen, or about as long as the edit is now
+        // With no length chosen: about as long as everything said, with only silences and filler cut
+        let aim = target ?? {
+            var all = r
+            all.choices.dropped = []; all.choices.useOrder = false; all.choices.useHook = false; all.choices.useEnding = false
+            return length(of: ranges(all))
+        }()
         let ideas = try await CostTag.$video.withValue(r.title) {
-            try await LLMClipService.shared.shortVersions(lines: plain, duration: r.duration, longForm: r.isLongForm,
-                                                          avoid: (r.versions ?? []).map(\.name), provider: provider, apiKey: key)
+            try await LLMClipService.shared.shortVersions(lines: plain, seconds: seconds, duration: r.duration, longForm: r.isLongForm,
+                                                          target: aim, avoid: (r.versions ?? []).map(\.name), provider: provider, apiKey: key)
         }
         let made = ideas.compactMap { version(from: $0, in: r) }
         guard !made.isEmpty else { throw fail("The AI's versions didn't fit this video. Try again.") }
@@ -545,6 +568,14 @@ enum ShortDoctor {
         r.versions = list
         r.show(first)
         return r
+    }
+
+    /// How long a version runs
+    static func length(of v: ShortReview.Version, in r: ShortReview) -> Double {
+        var x = r
+        x.versions = (r.versions ?? []) + [v]
+        x.show(x.versions!.count - 1)
+        return length(of: ranges(x))
     }
 
     /// Turns the AI's idea into a version, keeping only what fits this video.
@@ -858,8 +889,8 @@ final class ShortDoctorModel: ObservableObject {
     func start(_ urls: [URL]) {
         error = nil
         guard job == nil || status == nil else { return }
-        let fresh = urls.filter { u in !reviews.contains { $0.path == u.path } }
-        if fresh.isEmpty, let u = urls.first { currentPath = u.path; return }
+        // A video reviewed before gets a fresh take, keeping the earlier edits as versions
+        let fresh = urls
         status = "Getting started…"; progress = 0
         queueDone = 0; queueTotal = fresh.count
         job = Task {
@@ -869,7 +900,8 @@ final class ShortDoctorModel: ObservableObject {
                 if Task.isCancelled { break }
                 do {
                     let goal = UserDefaults.standard.string(forKey: "improve_goal").flatMap { $0 == "auto" ? nil : $0 }
-                    let r = try await ShortDoctor.review(path: url.path, allowCloud: true, goal: goal) { p, msg in
+                    let previous = reviews.first { $0.path == url.path }
+                    let r = try await ShortDoctor.review(path: url.path, allowCloud: true, goal: previous?.goal ?? goal, previous: previous) { p, msg in
                         Task { @MainActor in self.progress = p; self.status = msg }
                     }
                     try Task.checkCancellation()
