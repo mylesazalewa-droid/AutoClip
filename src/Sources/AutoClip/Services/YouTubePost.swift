@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 import Network
 import CryptoKit
 import Security
@@ -128,6 +129,81 @@ final class YouTubePost: ObservableObject {
         return json
     }
 
+    // MARK: Staying in the Shorts feed
+
+    /// YouTube holds back a new Short while it's still testing the last one, so uploads are spaced out.
+    static let minimumGap: TimeInterval = 8 * 3600
+    static let suggestedGap: TimeInterval = 10 * 3600
+    /// YouTube ignores every hashtag in a description that has too many, so a few strong ones are kept.
+    nonisolated static let maxHashtags = 15
+    private static let lastPublishKey = "yt_lastPublishAt"
+    nonisolated private static let postedKey = "yt_postedFingerprints"
+
+    /// When the most recent upload goes (or went) public.
+    static var lastPublish: Date? { UserDefaults.standard.object(forKey: lastPublishKey) as? Date }
+
+    /// The earliest time a new upload won't crowd the last one, or nil when now is fine.
+    static var nextGoodTime: Date? {
+        guard let last = lastPublish, Date().timeIntervalSince(last) < minimumGap else { return nil }
+        return last.addingTimeInterval(suggestedGap)
+    }
+
+    /// Identifies a file by its contents, so a renamed copy still counts as the same video.
+    nonisolated static func fingerprint(_ url: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+        let chunk = 4 << 20
+        var hasher = SHA256()
+        hasher.update(data: Data(String(size).utf8))
+        if let head = try? h.read(upToCount: chunk) { hasher.update(data: head) }
+        if size > Int64(chunk * 2) {
+            try? h.seek(toOffset: UInt64(size - Int64(chunk)))
+            if let tail = try? h.read(upToCount: chunk) { hasher.update(data: tail) }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// True when this exact file was uploaded from AutoClip before.
+    nonisolated static func alreadyPosted(_ url: URL) -> Bool {
+        guard let f = fingerprint(url) else { return false }
+        return (UserDefaults.standard.stringArray(forKey: postedKey) ?? []).contains(f)
+    }
+
+    private static func remember(posted url: URL, publishAt: Date) {
+        if let f = fingerprint(url) {
+            var list = UserDefaults.standard.stringArray(forKey: postedKey) ?? []
+            if !list.contains(f) { list.append(f) }
+            UserDefaults.standard.set(Array(list.suffix(500)), forKey: postedKey)
+        }
+        if lastPublish.map({ publishAt > $0 }) ?? true { UserDefaults.standard.set(publishAt, forKey: lastPublishKey) }
+    }
+
+    /// Keeps the first `keep` hashtags in a text and removes the rest.
+    nonisolated static func capHashtags(_ text: String, keep: Int) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"(?<![\w&/])#[\p{L}\p{N}_]+"#) else { return text }
+        let matches = re.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard matches.count > keep else { return text }
+        var out = text
+        // From the end, so the earlier ranges stay valid
+        for m in matches.dropFirst(keep).reversed() {
+            if let r = Range(m.range, in: out) { out.removeSubrange(r) }
+        }
+        return out.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Length and shape: YouTube only treats a video of up to 3 minutes that's vertical or square as a Short.
+    nonisolated static func shortsFit(_ url: URL) async -> (duration: Double, vertical: Bool)? {
+        let asset = AVURLAsset(url: url)
+        guard let duration = try? await asset.load(.duration).seconds,
+              let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let natural = try? await track.load(.naturalSize),
+              let transform = try? await track.load(.preferredTransform) else { return nil }
+        let box = CGRect(origin: .zero, size: natural).applying(transform)
+        return (duration, abs(box.width) <= abs(box.height) * 1.01)
+    }
+
     // MARK: Uploading
 
     struct Post {
@@ -148,7 +224,12 @@ final class YouTubePost: ObservableObject {
         // YouTube's limits: 100 characters for the title, no < or >
         title = String(title.replacingOccurrences(of: "<", with: "").replacingOccurrences(of: ">", with: "").prefix(100))
         var description = post.description.replacingOccurrences(of: "<", with: "").replacingOccurrences(of: ">", with: "")
-        if !description.localizedCaseInsensitiveContains("#shorts") { description += (description.isEmpty ? "" : "\n\n") + "#Shorts" }
+        // Only a video YouTube will treat as a Short gets #Shorts
+        let fit = await Self.shortsFit(post.file)
+        let isShort = fit.map { $0.duration <= 180.5 && $0.vertical } ?? true
+        let tagged = description.localizedCaseInsensitiveContains("#shorts")
+        description = Self.capHashtags(description, keep: isShort && !tagged ? Self.maxHashtags - 1 : Self.maxHashtags)
+        if isShort, !description.localizedCaseInsensitiveContains("#shorts") { description += (description.isEmpty ? "" : "\n\n") + "#Shorts" }
 
         var status: [String: Any] = ["selfDeclaredMadeForKids": post.madeForKids]
         if let at = post.publishAt, at > Date().addingTimeInterval(60) {
@@ -192,7 +273,8 @@ final class YouTubePost: ObservableObject {
             throw Failure(message: Self.explain(data, fallback: "The upload didn't finish. Please try again."))
         }
         AppLog.write("YouTube: uploaded a clip")
-        return URL(string: "https://youtube.com/shorts/\(id)")!
+        Self.remember(posted: post.file, publishAt: post.publishAt ?? Date())
+        return URL(string: isShort ? "https://youtube.com/shorts/\(id)" : "https://youtube.com/watch?v=\(id)")!
     }
 
     /// YouTube's reason, in plain words where it's a common one.
@@ -348,6 +430,9 @@ struct YouTubePostSheet: View {
     @State private var progress: Double?
     @State private var posted: URL?
     @State private var error: String?
+    @State private var duplicate = false
+    @State private var crowded: Date?
+    @State private var notAShort: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -369,6 +454,7 @@ struct YouTubePostSheet: View {
                 Text("\(title.count)/100").font(.ui(size: 11)).foregroundColor(title.count > 100 ? Theme.danger : Theme.muted)
                 TextEditor(text: $description).font(.ui(size: 13)).frame(height: 110)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.ink.opacity(0.15)))
+                feedWarnings
                 Toggle("Schedule it", isOn: $schedule).toggleStyle(.checkbox)
                 if schedule {
                     DatePicker("Goes public", selection: $when, in: Date().addingTimeInterval(15 * 60)...)
@@ -398,8 +484,41 @@ struct YouTubePostSheet: View {
             title = draft.seo?.title ?? draft.title
             var d = draft.seo?.description ?? ""
             if let tags = draft.seo?.hashtags, !tags.isEmpty { d += (d.isEmpty ? "" : "\n\n") + tags.joined(separator: " ") }
-            description = d
+            description = YouTubePost.capHashtags(d, keep: YouTubePost.maxHashtags - 1)
+            // Space uploads out: a Short posted hours after the last one can be held back from the feed
+            if let next = YouTubePost.nextGoodTime {
+                crowded = YouTubePost.lastPublish
+                schedule = true
+                when = next
+            }
+            let file = file
+            Task {
+                duplicate = await Task.detached { YouTubePost.alreadyPosted(file) }.value
+                if let fit = await YouTubePost.shortsFit(file) {
+                    if fit.duration > 180.5 {
+                        notAShort = "It's \(Int(fit.duration / 60)):\(String(format: "%02d", Int(fit.duration) % 60)) long. Shorts can be up to 3:00, so this posts as a regular video."
+                    } else if !fit.vertical {
+                        notAShort = "It's wider than tall, so it posts as a regular video. Shorts need vertical (9:16) or square."
+                    }
+                }
+            }
         }
+    }
+
+    /// What could keep this upload out of the Shorts feed.
+    @ViewBuilder private var feedWarnings: some View {
+        if duplicate {
+            warning("You've posted this exact file before. YouTube holds back re-uploads, so post a new edit instead. If a Short is slow to start, leave it up rather than deleting and posting it again.")
+        }
+        if let notAShort { warning(notAShort) }
+        if let crowded {
+            warning("Your last upload \(crowded > Date() ? "goes" : "went") public \(crowded.formatted(date: .abbreviated, time: .shortened)). Posting within 8 hours of it can hold this one back while YouTube tests the first, so it's scheduled 10 hours after.")
+        }
+    }
+
+    private func warning(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.ui(size: 12)).foregroundColor(Theme.danger).fixedSize(horizontal: false, vertical: true)
     }
 
     private func post() {

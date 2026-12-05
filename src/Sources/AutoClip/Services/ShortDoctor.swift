@@ -112,7 +112,17 @@ struct ShortReview: Codable, Equatable, Identifiable {
 }
 
 enum ShortDoctor {
-    static let maxLength = 600.0
+    /// Long-form videos can come in too: they get a cold-open hook and tighter pacing instead of a Shorts cut.
+    static let maxLength = 3 * 3600.0
+    /// YouTube counts a vertical or square video of up to 3 minutes as a Short.
+    static let shortsLimit = 180.0
+    /// Aim a little under the limit so the edit never lands on 3:00 exactly.
+    static let shortsTarget = 175.0
+    /// Videos up to this long are treated as Shorts; longer ones are long-form edits.
+    static let shortsSourceLimit = 300.0
+
+    /// A video longer than a Short's source: the edit keeps it long-form and opens on a teaser of the hook.
+    static func isLongForm(_ r: ShortReview) -> Bool { r.duration > shortsSourceLimit }
     private static let tightPause = 0.3
     private static func fail(_ m: String) -> NSError { NSError(domain: "AutoClip", code: 90, userInfo: [NSLocalizedDescriptionKey: m]) }
 
@@ -289,7 +299,7 @@ enum ShortDoctor {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
         guard duration > 3 else { throw fail("This video is too short to review.") }
-        guard duration <= maxLength else { throw fail("This is built for shorts of up to 10 minutes. Use Clips to cut shorts from longer videos.") }
+        guard duration <= maxLength else { throw fail("This works on videos of up to 3 hours. Use Clips to cut shorts from longer recordings.") }
         progress(0.08, "Listening to what's said…")
         let words = try await TranscriptCache.transcript(for: path) { _ in }
         guard words.count >= 4 else { throw fail("No speech found. This looks at what's said, so it needs someone talking.") }
@@ -311,10 +321,12 @@ enum ShortDoctor {
         if allowCloud { key = await LLMClipService.shared.loadAPIKey(for: provider) ?? "" }
         let local = await LocalAI.ready()
         if !key.isEmpty || local {
-            let plain = r.lines.enumerated().map { (index: $0, start: $1.start, text: spokenText($1)) }
+            let plain = r.lines.enumerated().map { (index: $0, start: $1.start, length: $1.end - $1.start, text: spokenText($1)) }
+            let longForm = isLongForm(r)
             do {
                 let idea = try await CostTag.$video.withValue(r.title) {
-                    try await LLMClipService.shared.shortReview(lines: plain, duration: duration, provider: provider, apiKey: key)
+                    try await LLMClipService.shared.shortReview(lines: plain, duration: duration, longForm: longForm,
+                                                                shortsTarget: shortsTarget, provider: provider, apiKey: key)
                 }
                 apply(idea, to: &r, engine: key.isEmpty ? "local" : "cloud")
             } catch {
@@ -359,6 +371,32 @@ enum ShortDoctor {
         r.summary = "Checked the pacing and the opening with simple rules. Add an AI key or turn on on-device AI for a fuller review, including a better order."
         r.choices.useHook = r.hook != nil && !mostlyUnheard(r)
         r.choices.dropped = mostlyUnheard(r) ? [] : Set(r.drops.map(\.line))
+        setOpening(&r)
+    }
+
+    /// The first seconds have to tell YouTube what the video is about: the hook is said out loud and the
+    /// same key words are on screen. A long-form edit plays the hook as a teaser and keeps it where it was said.
+    static func setOpening(_ r: inout ShortReview) {
+        if isLongForm(r) { r.choices.keepHookInPlace = true }
+        let opening = lineOrder(r).first.flatMap { r.lines.indices.contains($0) ? r.lines[$0] : nil }
+        let suggested = r.choices.useHook ? r.hook?.text : nil
+        let text = (suggested?.isEmpty == false ? suggested : opening.map { spokenText($0).split(separator: " ").prefix(7).joined(separator: " ") }) ?? ""
+        r.choices.hookText = text
+        // Text burned into the video already would clash with a second line on top
+        r.choices.useHookText = !text.isEmpty && !r.hasBurnedText
+    }
+
+    /// What stands between this edit and YouTube treating it as a Short. Empty when it fits.
+    static func shortsProblems(_ r: ShortReview, editLength: Double, aspect: CGFloat) -> [String] {
+        guard !isLongForm(r) else { return [] }
+        var out: [String] = []
+        if editLength > shortsLimit {
+            out.append("It runs \(Int(editLength.rounded()))s. Shorts can be up to 3:00, so switch off lines until it's under that, or it posts as a regular video.")
+        }
+        if aspect > 1.01 {
+            out.append("It's wider than tall. Shorts need a vertical (9:16) or square video. Use Clips to reframe it to 9:16 first.")
+        }
+        return out
     }
 
     /// Fills the review from what the AI said, keeping only what fits this video.
@@ -403,7 +441,13 @@ enum ShortDoctor {
         c.useOrder = r.order != nil && confident
         c.useEnding = r.ending?.line != nil && confident
         c.dropped = confident ? Set(r.drops.map(\.line)) : []
+        // A Short over 3 minutes isn't a Short: the AI's cuts are what bring it under, so they start on
+        if !isLongForm(r), r.duration > shortsLimit, !mostlyUnheard(r) {
+            c.dropped = Set(r.drops.map(\.line))
+            c.useOrder = r.order != nil
+        }
         r.choices = c
+        setOpening(&r)
     }
 
     // MARK: Warnings

@@ -282,12 +282,15 @@ Other reels from this talk ALREADY cover these ideas — pick a clearly DIFFEREN
         let topicLine = (topic?.trimmingCharacters(in: .whitespaces).isEmpty == false)
             ? "\nTHEME: build the story around \"\(topic!)\".\n" : ""
         let target = Int(targetDuration)
+        // Room to finish a strong thought, but a Short must stay under YouTube's 3:00 limit
+        // (unless a longer target was chosen on purpose)
+        let stretch = min(max(Int(Double(target) * 1.6), 90), max(target, 178))
 
         let singlePrompt = """
 You are an expert short-form video editor (Reels, TikTok, Shorts). Below is the full transcript of a talk, one numbered sentence per line with its timestamp and length.
 \(kind.promptContext)
 \(topicLine)\(taste)
-Pick ONE single continuous passage (one run of CONSECUTIVE sentences, no jumps) of about \(target) seconds (acceptable: \(Int(Double(target) * 0.7))–\(Int(Double(target) * 1.2))s, or up to \(max(Int(Double(target) * 1.6), 90))s if that's what it takes to finish the thought) that works perfectly as a stand-alone short.
+Pick ONE single continuous passage (one run of CONSECUTIVE sentences, no jumps) of about \(target) seconds (acceptable: \(Int(Double(target) * 0.7))–\(min(Int(Double(target) * 1.2), stretch))s, or up to \(stretch)s if that's what it takes to finish the thought) that works perfectly as a stand-alone short.
 
 Rules:
 - It must START on a line that grabs attention and makes sense with no context — never on a line that depends on what came before ("And so…", "That's why…", "He said…").
@@ -308,7 +311,7 @@ Respond with ONLY valid JSON, no markdown:
 You are an expert short-form video editor (Reels, TikTok, Shorts). Below is the full transcript of a talk, one numbered sentence per line with its timestamp and length.
 \(kind.promptContext)
 \(topicLine)\(taste)
-Build ONE coherent short of about \(target) seconds (acceptable: \(Int(Double(target) * 0.85))–\(Int(Double(target) * 1.15))s) by choosing runs of CONSECUTIVE sentences. It must make complete sense to someone who never saw the talk. Finishing the thought matters more than the length: if a really strong point needs it, you may run up to \(max(Int(Double(target) * 1.6), 90))s rather than cut it off.
+Build ONE coherent short of about \(target) seconds (acceptable: \(Int(Double(target) * 0.85))–\(min(Int(Double(target) * 1.15), stretch))s) by choosing runs of CONSECUTIVE sentences. It must make complete sense to someone who never saw the talk. Finishing the thought matters more than the length: if a really strong point needs it, you may run up to \(stretch)s rather than cut it off.
 
 Structure:
 1. HOOK (first 3–8s): the most curiosity-grabbing or bold line. It may come from anywhere in the talk.
@@ -322,7 +325,7 @@ Rules:
 - Keep runs in their original order after the hook. Prefer fewer, longer runs (2–5) over many tiny jumps.
 - Skip greetings, announcements, housekeeping, "turn to page…", jokes that need context, and anything referring to visuals the viewer can't see.
 - Never use sentences marked (USED) — they belong to other reels. This is reel #\(reelNumber); pick a different idea from the other reels.\(othersLine)
-- Count the seconds: the sum of the chosen sentences' lengths should be within the range above (or up to \(max(Int(Double(target) * 1.6), 90))s only to finish a strong thought).
+- Count the seconds: the sum of the chosen sentences' lengths should be within the range above (or up to \(stretch)s only to finish a strong thought).
 
 Transcript:
 \(lines)
@@ -537,23 +540,42 @@ Respond with ONLY valid JSON, no markdown:
         var endingNote = ""
     }
 
-    /// Reviews a finished short. With no key, it runs on this Mac's on-device AI.
-    func shortReview(lines: [(index: Int, start: Double, text: String)], duration: Double,
+    /// Reviews a finished video. A Short (up to a few minutes) is cut to fit YouTube Shorts; a long-form
+    /// video gets a cold-open hook and tighter pacing. With no key, it runs on this Mac's on-device AI.
+    func shortReview(lines: [(index: Int, start: Double, length: Double, text: String)], duration: Double,
+                     longForm: Bool = false, shortsTarget: Double = 175,
                      provider: AIProvider, apiKey: String) async throws -> ShortIdea {
-        let script = lines.map { "[\($0.index)] \(Int($0.start))s: \($0.text)" }.joined(separator: "\n")
+        let script = lines.map { "[\($0.index)] \(Int($0.start))s (\(Int($0.length.rounded()))s long): \($0.text)" }.joined(separator: "\n")
+        let target = Int(shortsTarget)
+        let format = longForm ? """
+This is a \(Int(duration / 60))-minute LONG-FORM video for YouTube. Keep it long-form: don't try to fit it under 3 minutes.
+- The "hook" becomes a cold open: that line plays first as a teaser, then the video runs from the start, so pick the one line from anywhere in the video that best makes a viewer need to keep watching.
+- Drop only what really drags: rambling, repeated points, false starts, dead air, housekeeping, "before we start" intros. Viewers decide in the first 30 seconds, so cut anything slow before the main topic starts.
+- Return "order" as [] and "order_why" as "": a long-form video keeps its order apart from the cold open.
+""" : """
+This is a YouTube Short. YouTube counts a vertical video of up to 3 minutes as a Short, and the first 3 seconds decide whether people keep watching.
+- The finished edit must be at most \(target) seconds. Each line's length is shown. If the kept lines add up to more than that, drop the weakest lines until they fit, even ones that are fine, and keep the ones that carry the main point and the payoff.
+- Shorter is fine when it's stronger: don't pad, but don't cut the payoff either.
+"""
         let prompt = """
-You are an expert editor of short-form video. This is the transcript of a finished \(Int(duration))-second short, one numbered line per sentence. You can only reorder or remove these lines. You can't add words anyone didn't say. Only suggest changes that really help, and keep the speaker's meaning. If it's already good, say so and leave things alone.
+You are an expert YouTube editor. This is the transcript of a finished \(Int(duration))-second video, one numbered line per sentence. You can only reorder or remove these lines. You can't add words anyone didn't say. Keep the speaker's meaning. Only suggest changes that really help.
+
+\(format)
+The opening matters most. YouTube decides what a video is about, and who to show it to, mostly from the words spoken in the first few seconds and the text on screen. So the best opening line:
+- says the actual topic out loud in plain, searchable words (the subject people would type to find it), in its first sentence;
+- grabs attention: a bold claim, a surprising fact, a question or the stakes. It can come from anywhere in the video, including the middle or the end;
+- makes sense with nothing before it, with no "he", "that" or "so" pointing to something earlier.
 
 \(script)
 
 Return:
 - "summary": 1–2 plain sentences on the biggest thing to improve.
 - "hook_score", "clarity_score", "ending_score": 0–100 for the video as it is.
-- "hook": a stronger opening if there is one, as {"line": number, "why": one sentence, "text": on-screen text of at most 8 words using the speaker's idea, "score_after": 0–100}. The line must make sense with nothing before it, with no "he", "that" or "so" pointing to something earlier. Use null if line 0 is already the best opening.
-- "hook_options": up to 3 other lines that could also open the video, in the same form as "hook". Same rule about making sense with nothing before them. Empty if there are none.
+- "hook": a stronger opening if there is one, as {"line": number, "why": one sentence, "text": on-screen text of at most 7 words, "score_after": 0–100}. The on-screen text must reuse the key topic words the speaker says in that line, so what's heard and what's read match. Use null if line 0 is already the best opening.
+- "hook_options": up to 3 other lines that could also open the video, in the same form as "hook". Empty if there are none.
 - "order": every line to keep, in the best order, as numbers. Keep the original order unless moving something clearly helps. Don't place a line before the thing it depends on.
 - "order_why": one sentence, or "" if nothing moved.
-- "drop": lines that drag or repeat, as [{"line": number, "why": short reason}]. Empty if none.
+- "drop": lines to cut, as [{"line": number, "why": short reason}]. Empty if none.
 - "ending": {"line": number of the best line to finish on or null to leave it, "note": one sentence}.
 
 If the video is a prayer or ends in one, the line with the closing "Amen" must stay the very last line: never move it, drop it or use it as the hook, and put nothing after it.

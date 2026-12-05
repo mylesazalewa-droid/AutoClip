@@ -44,7 +44,7 @@ struct ImproveShortTab: View {
                     ShortScriptView()
                 } else {
                 CinematicHero(path: nil, eyebrow: "Create", title: "Improve a Clip",
-                              detail: "Drop in a video you've already made. AutoClip looks for a stronger hook, silences to cut and a better order, and you choose what to keep. Your original file isn't changed.",
+                              detail: "Drop in a video you've already made, short or long. AutoClip finds the strongest hook, even from the middle, and moves it to the first seconds, cuts silences and slow lines, and keeps Shorts under 3:00. You choose what to keep. Your original file isn't changed.",
                               height: 400, icon: "wand.and.stars") {
                     Button { choose() } label: { Label("Choose a video", systemImage: "plus") }.buttonStyle(PrimaryButtonStyle())
                 }
@@ -318,6 +318,7 @@ private struct ShortReviewPage: View {
             let after = ShortDoctor.length(of: ranges)
             Text("\(assessTime(review.duration)) → \(assessTime(after)) · \(Int((review.duration - after).rounded()))s shorter")
                 .font(.ui(size: 13, weight: .medium)).foregroundColor(Theme.text).monospacedDigit()
+            shortsCheck(after: after)
             if let p = saving {
                 HStack(spacing: 10) {
                     ProgressView(value: p).tint(Theme.action)
@@ -336,6 +337,27 @@ private struct ShortReviewPage: View {
                 .buttonStyle(SecondaryButtonStyle(compact: true))
             if let saveError { Text(saveError).font(.ui(size: 12)).foregroundColor(Theme.danger).fixedSize(horizontal: false, vertical: true) }
             Spacer(minLength: 0)
+        }
+    }
+
+    /// Whether YouTube will treat the edit as a Short: up to 3:00, vertical or square.
+    @ViewBuilder private func shortsCheck(after: Double) -> some View {
+        if ShortDoctor.isLongForm(review) {
+            Label(review.choices.useHook ? "Long-form edit: the hook plays first as a teaser, then the video runs." : "Long-form edit: Shorts limits don't apply.", systemImage: "film")
+                .font(.ui(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
+        } else {
+            let problems = ShortDoctor.shortsProblems(review, editLength: after, aspect: aspect)
+            if problems.isEmpty {
+                Label("Fits YouTube Shorts: under 3:00 and \(aspect < 0.99 ? "vertical" : "square").", systemImage: "checkmark.circle.fill")
+                    .font(.ui(size: 12)).foregroundColor(Theme.good)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(problems, id: \.self) { p in
+                        Label(p, systemImage: "exclamationmark.triangle.fill")
+                            .font(.ui(size: 12)).foregroundColor(Theme.danger).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
     }
 
