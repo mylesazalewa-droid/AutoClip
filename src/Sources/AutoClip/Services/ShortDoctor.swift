@@ -39,6 +39,47 @@ struct ShortReview: Codable, Equatable, Identifiable {
     var hookOptions: [Hook]?
     /// Width ÷ height of the picture as it plays (nil on reviews from before this was kept)
     var aspect: Double?
+    /// Where the speaker stands, for following them (shorts only)
+    var faceTrack: FaceTrack?
+    /// Other edits to choose between, each opening a different way
+    var versions: [Version]?
+    /// The version showing (an index into versions)
+    var versionShown: Int?
+
+    /// One complete edit: its opening, order, cuts and ending
+    struct Version: Codable, Equatable {
+        var name: String
+        var why: String
+        var hook: Hook?
+        var order: [Int]?
+        var drops: [Int]
+        var ending: Int?
+        var hookText: String
+        var loop: Bool?
+    }
+
+    /// The edit as it stands, to keep as a version
+    var currentVersion: Version {
+        Version(name: "First review", why: summary, hook: choices.useHook ? hook : nil, order: choices.useOrder ? order : nil,
+                drops: Array(choices.dropped).sorted(), ending: choices.useEnding ? ending?.line : nil, hookText: choices.hookText)
+    }
+
+    /// Shows one version: its opening, order, cuts and ending become the switched-on choices
+    mutating func show(_ i: Int) {
+        guard let v = versions?[safe: i] else { return }
+        versionShown = i
+        hook = v.hook
+        choices.useHook = v.hook != nil
+        if let o = v.order, !isLongForm { order = o; choices.useOrder = true } else { choices.useOrder = false }
+        choices.dropped = Set(v.drops)
+        if let e = v.ending { ending = Ending(line: e, note: ending?.note ?? ""); choices.useEnding = true } else { choices.useEnding = false }
+        choices.hookText = v.hookText
+        choices.useHookText = !hasBurnedText && !v.hookText.isEmpty
+        if isLongForm { choices.keepHookInPlace = true }
+    }
+
+    /// Vertical or square as it comes out (landscape shorts are reframed when that's switched on)
+    var comesOutShortShape: Bool { isShortShape || (!isLongForm && choices.vertical) }
 
     /// Vertical or square: the shapes YouTube shows in the Shorts feed
     var isShortShape: Bool { (aspect ?? 9.0 / 16) <= 1.05 }
@@ -76,6 +117,12 @@ struct ShortReview: Codable, Equatable, Identifiable {
         var removeStutters = true
         /// Where stale stretches of picture get punch-in zooms
         var punchIns: [Double]?
+        /// Landscape footage: make it vertical, following the speaker (nil = yes)
+        var makeVertical: Bool?
+        var vertical: Bool {
+            get { makeVertical ?? true }
+            set { makeVertical = newValue }
+        }
     }
 
     var lines: [ReelDraft.Sentence] { ReelDraft.sentences(from: words) }
@@ -319,6 +366,10 @@ enum ShortDoctor {
             progress(0.52, "Watching the picture…")
             r.picture = await ShortPicture.read(path: path, duration: duration)
         }
+        if !r.isLongForm {
+            progress(0.56, "Finding the speaker…")
+            r.faceTrack = await FaceTrack.find(path: path, duration: duration)
+        }
         try Task.checkCancellation()
         progress(0.6, "Looking for a better hook…")
         applyRules(&r)
@@ -458,6 +509,67 @@ enum ShortDoctor {
         setOpeningDefaults(&r)
     }
 
+    // MARK: Versions
+
+    /// Whether AI is there to make versions: the user's key, or on-device AI for a transcript that fits
+    static func canMakeVersions(_ r: ShortReview) async -> Bool {
+        let key = await LLMClipService.shared.loadAPIKey(for: LLMClipService.chosenProvider) ?? ""
+        if !key.isEmpty { return true }
+        return r.lines.reduce(0) { $0 + spokenText($1).count + 12 } < 20_000 ? await LocalAI.ready() : false
+    }
+
+    /// Asks the AI for three more edits, each opening a different way, and shows the first of them.
+    /// The edit as it was is kept as the first version, so it's always there to go back to.
+    static func makeVersions(_ r: ShortReview) async throws -> ShortReview {
+        var r = r
+        let provider = LLMClipService.chosenProvider
+        let key = await LLMClipService.shared.loadAPIKey(for: provider) ?? ""
+        let plain = r.lines.enumerated().map { (index: $0, start: $1.start, text: spokenText($1)) }
+        let ideas = try await CostTag.$video.withValue(r.title) {
+            try await LLMClipService.shared.shortVersions(lines: plain, duration: r.duration, longForm: r.isLongForm,
+                                                          avoid: (r.versions ?? []).map(\.name), provider: provider, apiKey: key)
+        }
+        let made = ideas.compactMap { version(from: $0, in: r) }
+        guard !made.isEmpty else { throw fail("The AI's versions didn't fit this video. Try again.") }
+        var list = r.versions ?? [r.currentVersion]
+        let first = list.count
+        list.append(contentsOf: made)
+        r.versions = list
+        r.show(first)
+        return r
+    }
+
+    /// Turns the AI's idea into a version, keeping only what fits this video.
+    static func version(from idea: LLMClipService.ShortVersionIdea, in r: ShortReview) -> ShortReview.Version? {
+        let count = r.lines.count
+        let valid = 0..<count
+        let close = Set(r.prayerClose)
+        var hook: ShortReview.Hook?
+        if let h = idea.hookLine, valid.contains(h), h != 0, !close.contains(h) {
+            let text = idea.hookText.isEmpty ? keyWords(spokenText(r.lines[h])) : idea.hookText
+            hook = .init(line: h, why: idea.why, text: text, scoreAfter: HookLab.wordScore(spokenText(r.lines[h])))
+        }
+        var order: [Int]?
+        var drops = Set(idea.drops.filter { valid.contains($0) && !close.contains($0) })
+        if !r.isLongForm {
+            var o: [Int] = []
+            for i in idea.order where valid.contains(i) && !o.contains(i) && !drops.contains(i) { o.append(i) }
+            if o.count >= 2 {
+                // Only lines it says to drop are dropped: any it forgot go back in after the line before them
+                for missing in valid where !o.contains(missing) && !drops.contains(missing) {
+                    if let at = o.lastIndex(where: { $0 < missing }) { o.insert(missing, at: at + 1) } else { o.append(missing) }
+                }
+                if o != o.sorted() { order = o }
+            }
+        }
+        guard hook != nil || order != nil || !drops.isEmpty else { return nil }
+        let ending = idea.endingLine.flatMap { valid.contains($0) && !drops.contains($0) && $0 != count - 1 ? $0 : nil }
+        let name = idea.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .init(name: name.isEmpty ? "Version" : String(name.prefix(28)), why: idea.why, hook: hook, order: order,
+                     drops: drops.sorted(), ending: r.isLongForm ? nil : ending,
+                     hookText: hook?.text ?? keyWords(spokenText(r.lines[order?.first ?? 0])), loop: idea.loop)
+    }
+
     // MARK: YouTube
 
     struct Check: Identifiable {
@@ -504,9 +616,10 @@ enum ShortDoctor {
             out.append(Check(ok: length <= shortsLimit, title: "3 minutes or less",
                              detail: length <= shortsLimit ? "It runs \(clock(length))."
                                 : "It runs \(clock(length)), \(Int((length - shortsLimit).rounded(.up))) seconds over. YouTube only shows Shorts up to 3:00 in the Shorts feed, so switch off lines below until it fits."))
-            out.append(Check(ok: r.isShortShape, title: "Vertical or square",
+            out.append(Check(ok: r.comesOutShortShape, title: "Vertical or square",
                              detail: r.isShortShape ? "The shape the Shorts feed shows."
-                                : "This is landscape, which the Shorts feed doesn't show. Make the short from Clips, which reframes it to vertical."))
+                                : r.comesOutShortShape ? "Filmed in landscape, so it's made vertical, following the speaker."
+                                : "This is landscape, which the Shorts feed doesn't show. Switch on Make it vertical below."))
         }
         if let f = firstWord {
             out.append(Check(ok: f <= 0.6, title: "Talking from the first second",
@@ -622,12 +735,12 @@ enum ShortDoctor {
     static func export(_ r: ShortReview, to url: URL, progress: @escaping (Double) -> Void) async throws {
         let (comp, mix, transform, natural) = try await composition(r)
         guard let session = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality) else { throw fail("Couldn't start saving.") }
-        let zooms = try await zoomComposition(r, comp: comp, transform: transform, natural: natural)
+        let zooms = try await framingComposition(r, comp: comp, transform: transform, natural: natural)
         session.videoComposition = zooms
         let text = r.choices.hookText.trimmingCharacters(in: .whitespacesAndNewlines)
         if r.choices.useHookText, !text.isEmpty, let track = try await comp.loadTracks(withMediaType: .video).first {
             let box = CGRect(origin: .zero, size: natural).applying(transform)
-            let size = CGSize(width: abs(box.width), height: abs(box.height))
+            let size = zooms?.renderSize ?? CGSize(width: abs(box.width), height: abs(box.height))
             let vc: AVMutableVideoComposition
             if let zooms { vc = zooms } else {
                 let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: track)

@@ -165,12 +165,15 @@ private struct ShortReviewPage: View {
     @State private var previewStop: Double?
     @State private var posting: PostedShort?
     @ObservedObject private var results = ShortResultsStore.shared
+    @State private var makingVersions = false
+    @State private var versionError: String?
+    @State private var canMakeVersions = true
     private let gold = Theme.sand
 
     private var ranges: [ClosedRange<Double>] { ShortDoctor.ranges(review) }
     private var lines: [ReelDraft.Sentence] { review.lines }
     /// Anything that changes the edit, to know when to rebuild the "after"
-    private var editKey: String { "\(ranges.map { "\($0.lowerBound)-\($0.upperBound)" })|\(showAfter)|\(review.choices.punchIns ?? [])" }
+    private var editKey: String { "\(ranges.map { "\($0.lowerBound)-\($0.upperBound)" })|\(showAfter)|\(review.choices.punchIns ?? [])|\(review.choices.vertical)|\(review.faceTrack != nil)" }
     /// The moment of the original on screen now
     private var playhead: Double { showAfter ? ShortDoctor.sourceTime(ofEdit: time, review) : time }
 
@@ -182,6 +185,8 @@ private struct ShortReviewPage: View {
                     scores
                     warnings
                     youtubeCard
+                    versionsCard
+                    if !review.isShortShape && !review.isLongForm { framingCard }
                     DropOffCard(review: $review, issues: dropOffs, playhead: playhead, real: results.latest(forVideo: review.path), onJump: jump)
                     hookCard
                     pacingCard
@@ -199,6 +204,13 @@ private struct ShortReviewPage: View {
             dropOffs = DropOffMap.find(review)
             if review.picture == nil, let picture = await ShortPicture.read(path: review.path, duration: review.duration) {
                 review.picture = picture
+            }
+        }
+        .task(id: review.path) {
+            canMakeVersions = await ShortDoctor.canMakeVersions(review)
+            // Reviews from before the speaker was tracked
+            if !review.isLongForm, review.faceTrack == nil, let track = await FaceTrack.find(path: review.path, duration: review.duration) {
+                review.faceTrack = track
             }
         }
         .sheet(item: $posting) { s in PostedShortSheet(draft: s) }
@@ -237,7 +249,8 @@ private struct ShortReviewPage: View {
                 let (comp, mix, transform, natural) = try await ShortDoctor.composition(review)
                 let item = AVPlayerItem(asset: comp)
                 item.audioMix = mix
-                item.videoComposition = try await ShortDoctor.zoomComposition(review, comp: comp, transform: transform, natural: natural)
+                item.videoComposition = try await ShortDoctor.framingComposition(review, comp: comp, transform: transform, natural: natural)
+                if ShortDoctor.makesVertical(review) { aspect = 9 / 16 }
                 player.replaceCurrentItem(with: item)
             } catch { buildError = error.localizedDescription }
         } else {
@@ -419,6 +432,84 @@ private struct ShortReviewPage: View {
             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warn.opacity(0.09)))
         }
+    }
+
+    /// Other edits, each opening a different way
+    private var versionsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.stack.3d.up.fill").foregroundColor(Theme.sand)
+                Text("Versions").font(.ui(size: 14, weight: .semibold)).foregroundColor(Theme.cream)
+                Spacer()
+                if makingVersions {
+                    ProgressView().controlSize(.small)
+                    Text("Making 3 versions…").font(.ui(size: 12)).foregroundColor(Theme.muted)
+                } else {
+                    Button(review.versions == nil ? "Make 3 versions" : "Make 3 more") { makeVersions() }
+                        .buttonStyle(SecondaryButtonStyle(compact: true)).disabled(!canMakeVersions)
+                }
+            }
+            Text(review.isLongForm
+                 ? "AI picks three different cold opens, each a different kind of hook from somewhere in the video. Switch between them to compare."
+                 : "AI makes three complete edits, each opening a different way (a bold claim, a question, the story or the payoff first), with its own order, cuts and ending. Switch between them to compare.")
+                .font(.ui(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            if !canMakeVersions {
+                Text("Needs AI: add a key in Settings → AI, or turn on on-device AI.").font(.ui(size: 12)).foregroundColor(Theme.warn)
+            }
+            if let versions = review.versions {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(versions.indices, id: \.self) { i in
+                            let on = review.versionShown == i
+                            Button { preview { review.show(i) } } label: {
+                                Text(versions[i].name).font(.ui(size: 12, weight: on ? .semibold : .regular))
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .background(Capsule().fill(on ? Theme.sand.opacity(0.22) : Theme.ink.opacity(0.06)))
+                                    .foregroundColor(on ? Theme.cream : Theme.text)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if let i = review.versionShown, let v = versions[safe: i] {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Opens on: “\(line(v.hook?.line ?? v.order?.first ?? 0))”").font(.ui(size: 12.5, weight: .medium)).foregroundColor(Theme.cream)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !v.why.isEmpty { Text(v.why).font(.ui(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true) }
+                        if v.loop == true { Label("Ends on a line that leads back into the opening, so it loops.", systemImage: "repeat").font(.ui(size: 12)).foregroundColor(Theme.good) }
+                    }
+                }
+            }
+            if let versionError { Text(versionError).font(.ui(size: 12)).foregroundColor(Theme.danger).fixedSize(horizontal: false, vertical: true) }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.line, lineWidth: 1))
+    }
+
+    private func makeVersions() {
+        makingVersions = true; versionError = nil
+        let r = review
+        Task {
+            do {
+                let made = try await ShortDoctor.makeVersions(r)
+                preview { review = made }
+            } catch {
+                versionError = error.localizedDescription
+            }
+            makingVersions = false
+        }
+    }
+
+    /// Landscape footage: made vertical, following the speaker
+    private var framingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            toggle($review.choices.vertical, "Make it vertical, following the speaker",
+                   review.faceTrack == nil ? "Finding the speaker… Until then it keeps to the middle." : "Filmed in landscape. The 9:16 frame follows the speaker as they move, like Clips does.")
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.line, lineWidth: 1))
     }
 
     /// What YouTube needs, checked against the edit as it stands

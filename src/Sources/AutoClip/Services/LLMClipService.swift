@@ -574,6 +574,76 @@ Respond with ONLY valid JSON, no markdown.
         throw lastError
     }
 
+    /// Several complete edits of one video, each opening a different way, to choose between.
+    struct ShortVersionIdea {
+        var name = ""
+        var why = ""
+        var hookLine: Int?
+        var hookText = ""
+        var order: [Int] = []
+        var drops: [Int] = []
+        var endingLine: Int?
+        var loop = false
+    }
+
+    func shortVersions(lines: [(index: Int, start: Double, text: String)], duration: Double, longForm: Bool,
+                       avoid: [String], provider: AIProvider, apiKey: String) async throws -> [ShortVersionIdea] {
+        let script = lines.map { "[\($0.index)] \(Int($0.start))s: \($0.text)" }.joined(separator: "\n")
+        let task = longForm ? """
+This is the transcript of a finished \(Int(duration / 60))-minute long-form YouTube video, one numbered line per sentence. Make 3 different cold opens: for each, the one line from anywhere in the video to play first, before the video plays from the top. "order" must be [] and "ending" null. "drop" only lines that clearly drag.
+""" : """
+This is the transcript of a finished \(Int(duration))-second short, one numbered line per sentence. Make 3 complete, different edits of it. Each can open on any line (often the best hook is in the middle), reorder lines, and drop lines that drag.\(duration > 180 ? " Each edit must come in under 180 seconds." : "")
+"""
+        let prompt = """
+You are an editor of viral YouTube Shorts. \(task) You can only use lines that were said: no new words.
+
+What holds viewers, from shorts that went viral:
+- The first 1–2 seconds decide it. Open on the line with the most tension: a bold or surprising claim, a question the viewer needs answered, the middle of a story, the payoff or result first, or a line that names the viewer's own struggle ("you").
+- The opening line must make sense with nothing before it: no "he", "that" or "so" pointing back.
+- After the hook, make a promise of what's coming, then deliver it in a straight line. Turns ("but", "so then") keep people watching; "and then" lists lose them.
+- Cut anything that repeats, warms up, or explains what was just said.
+- End on the strongest line, and when one fits, a line that leads back into the opening so the video loops.
+
+Make the 3 edits really different: each uses a different kind of opening from the list above, named in "name" (2–4 words, like "Bold claim", "Question first", "Story first", "Payoff first", "Your struggle").\(avoid.isEmpty ? "" : " Don't repeat these openings, already tried: \(avoid.joined(separator: "; ")).")
+
+If the video is a prayer or ends in one, the line with the closing "Amen" must stay the very last line: never move it, drop it or use it as the opening, and put nothing after it.
+
+\(script)
+
+Return {"versions": [ ... 3 items ... ]}, each:
+{"name": "...", "why": one sentence on why this opening holds viewers, "hook": line number to open on, "text": on-screen text of at most 8 words using the key words said in that line, "order": every line to keep in order (the hook first), "drop": [line numbers left out], "ending": line number to finish on or null, "loop": true if the last line leads back into the first}
+
+Respond with ONLY valid JSON, no markdown.
+"""
+        var lastError: Error = llmError("The versions didn't come back. Try again.")
+        for _ in 1...2 {
+            let text = apiKey.isEmpty ? try await LocalAI.generate(prompt) : try await ask(prompt, provider: provider, apiKey: apiKey)
+            let found = Self.parseShortVersions(text)
+            if !found.isEmpty { return found }
+            lastError = llmError("The versions weren't readable. Try again.")
+        }
+        throw lastError
+    }
+
+    static func parseShortVersions(_ text: String) -> [ShortVersionIdea] {
+        guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"),
+              let o = try? JSONSerialization.jsonObject(with: Data(String(text[a...b]).utf8)) as? [String: Any],
+              let list = o["versions"] as? [[String: Any]] else { return [] }
+        func int(_ v: Any?) -> Int? { (v as? Int) ?? (v as? Double).map { Int($0) } ?? (v as? String).flatMap { Int($0) } }
+        return list.map { v in
+            var x = ShortVersionIdea()
+            x.name = v["name"] as? String ?? ""
+            x.why = v["why"] as? String ?? ""
+            x.hookLine = int(v["hook"])
+            x.hookText = v["text"] as? String ?? ""
+            x.order = (v["order"] as? [Any] ?? []).compactMap { int($0) }
+            x.drops = (v["drop"] as? [Any] ?? []).compactMap { int($0) }
+            x.endingLine = int(v["ending"])
+            x.loop = v["loop"] as? Bool ?? false
+            return x
+        }
+    }
+
     static func parseShortIdea(_ text: String) -> ShortIdea? {
         guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"),
               let o = try? JSONSerialization.jsonObject(with: Data(String(text[a...b]).utf8)) as? [String: Any] else { return nil }
