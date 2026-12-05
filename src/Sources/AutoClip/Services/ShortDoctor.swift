@@ -37,6 +37,14 @@ struct ShortReview: Codable, Equatable, Identifiable {
     var picture: ShortPicture?
     /// Other openings the AI liked
     var hookOptions: [Hook]?
+    /// Width ÷ height of the picture as it plays (nil on reviews from before this was kept)
+    var aspect: Double?
+
+    /// Vertical or square: the shapes YouTube shows in the Shorts feed
+    var isShortShape: Bool { (aspect ?? 9.0 / 16) <= 1.05 }
+    /// A long-form video: landscape and over 3 minutes, or anything over 10 minutes. These keep
+    /// their order and get a cold open (the hook played first, then the video from the top).
+    var isLongForm: Bool { duration > 600 || (!isShortShape && duration > 180) }
 
     struct Hook: Codable, Equatable {
         var line: Int
@@ -112,7 +120,9 @@ struct ShortReview: Codable, Equatable, Identifiable {
 }
 
 enum ShortDoctor {
-    static let maxLength = 600.0
+    static let maxLength = 3 * 3600.0
+    /// YouTube shows videos up to 3 minutes in the Shorts feed
+    static let shortsLimit = 180.0
     private static let tightPause = 0.3
     private static func fail(_ m: String) -> NSError { NSError(domain: "AutoClip", code: 90, userInfo: [NSLocalizedDescriptionKey: m]) }
 
@@ -289,18 +299,26 @@ enum ShortDoctor {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
         guard duration > 3 else { throw fail("This video is too short to review.") }
-        guard duration <= maxLength else { throw fail("This is built for shorts of up to 10 minutes. Use Clips to cut shorts from longer videos.") }
+        guard duration <= maxLength else { throw fail("This works on videos of up to 3 hours.") }
         progress(0.08, "Listening to what's said…")
         let words = try await TranscriptCache.transcript(for: path) { _ in }
         guard words.count >= 4 else { throw fail("No speech found. This looks at what's said, so it needs someone talking.") }
         var r = ShortReview(path: path, title: YTDLP.title(fromFile: url), duration: duration, words: words)
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let size = try? await track.load(.naturalSize), let t = try? await track.load(.preferredTransform) {
+            let box = CGRect(origin: .zero, size: size).applying(t)
+            if box.height != 0 { r.aspect = abs(box.width / box.height) }
+        }
         applyLevels(await measureLevels(asset), to: &r)
         guard r.lines.count >= 1 else { throw fail("No speech found. This looks at what's said, so it needs someone talking.") }
         progress(0.45, "Checking for music and burned-in captions…")
         r.hasMusic = await hasMusic(url)
         r.hasBurnedText = await hasBurnedCaptions(asset, duration: duration, words: words)
-        progress(0.52, "Watching the picture…")
-        r.picture = await ShortPicture.read(path: path, duration: duration)
+        // Reading every frame of a long video takes a while, and its punch-ins matter less
+        if duration <= 900 {
+            progress(0.52, "Watching the picture…")
+            r.picture = await ShortPicture.read(path: path, duration: duration)
+        }
         try Task.checkCancellation()
         progress(0.6, "Looking for a better hook…")
         applyRules(&r)
@@ -309,12 +327,15 @@ enum ShortDoctor {
         let provider = LLMClipService.chosenProvider
         var key = ""
         if allowCloud { key = await LLMClipService.shared.loadAPIKey(for: provider) ?? "" }
-        let local = await LocalAI.ready()
+        let plain = r.lines.enumerated().map { (index: $0, start: $1.start, text: spokenText($1)) }
+        // On-device AI reads about 8,000 tokens, so a long transcript stays with the rules there
+        let fitsLocal = plain.reduce(0) { $0 + $1.text.count + 12 } < 20_000
+        let local = fitsLocal ? await LocalAI.ready() : false
         if !key.isEmpty || local {
-            let plain = r.lines.enumerated().map { (index: $0, start: $1.start, text: spokenText($1)) }
             do {
+                let long = r.isLongForm
                 let idea = try await CostTag.$video.withValue(r.title) {
-                    try await LLMClipService.shared.shortReview(lines: plain, duration: duration, provider: provider, apiKey: key)
+                    try await LLMClipService.shared.shortReview(lines: plain, duration: duration, longForm: long, provider: provider, apiKey: key)
                 }
                 apply(idea, to: &r, engine: key.isEmpty ? "local" : "cloud")
             } catch {
@@ -339,7 +360,9 @@ enum ShortDoctor {
         let first = scores[0]
         let delay = lines[0].start
         r.hookScore = Int(min(100, max(10, 55 + Double(first) * 7 - delay * 12)).rounded())
-        if let best = scores.indices.dropFirst().max(by: { scores[$0] < scores[$1] }), scores[best] >= first + 3 {
+        // A hook has to stand as a thought of its own: not a one-word "Why?", nor a long run-on
+        let sized = scores.indices.dropFirst().filter { (5...30).contains(spokenText(lines[$0]).split(separator: " ").count) }
+        if let best = sized.max(by: { scores[$0] < scores[$1] }), scores[best] >= first + 3 {
             let text = spokenText(lines[best])
             r.hook = .init(line: best, why: "This line stands on its own and grabs attention more than the current opening.",
                            text: text.split(separator: " ").prefix(8).joined(separator: " "),
@@ -359,6 +382,34 @@ enum ShortDoctor {
         r.summary = "Checked the pacing and the opening with simple rules. Add an AI key or turn on on-device AI for a fuller review, including a better order."
         r.choices.useHook = r.hook != nil && !mostlyUnheard(r)
         r.choices.dropped = mostlyUnheard(r) ? [] : Set(r.drops.map(\.line))
+        setOpeningDefaults(&r)
+    }
+
+    /// A long video keeps its order with the hook played first as a cold open. Either way, words on
+    /// screen in the first seconds that match what's said help viewers, and YouTube, see what
+    /// it's about, so they start switched on unless captions are already burned in.
+    static func setOpeningDefaults(_ r: inout ShortReview) {
+        if r.isLongForm {
+            r.order = nil
+            r.choices.useOrder = false
+            r.choices.keepHookInPlace = true
+        }
+        let opening = r.choices.useHook ? r.hook?.line : 0
+        if r.choices.hookText.isEmpty {
+            if let h = r.hook, r.choices.useHook { r.choices.hookText = h.text }
+            else if let o = opening, r.lines.indices.contains(o) { r.choices.hookText = keyWords(spokenText(r.lines[o])) }
+        }
+        r.choices.useHookText = !r.hasBurnedText && !r.choices.hookText.isEmpty
+    }
+
+    /// The first few words of a line, without the filler at its start, for on-screen text
+    static func keyWords(_ line: String, max: Int = 8) -> String {
+        let skip: Set<String> = ["hey", "so", "and", "but", "um", "uh", "like", "well", "okay", "now", "you know", "yeah"]
+        var words = line.split(separator: " ").map(String.init)
+        while let w = words.first, words.count > 3, skip.contains(w.lowercased().trimmingCharacters(in: .punctuationCharacters)) { words.removeFirst() }
+        var text = words.prefix(max).joined(separator: " ")
+        if words.count > max { text = text.trimmingCharacters(in: .punctuationCharacters) + "…" }
+        return text.prefix(1).uppercased() + text.dropFirst()
     }
 
     /// Fills the review from what the AI said, keeping only what fits this video.
@@ -404,6 +455,80 @@ enum ShortDoctor {
         c.useEnding = r.ending?.line != nil && confident
         c.dropped = confident ? Set(r.drops.map(\.line)) : []
         r.choices = c
+        setOpeningDefaults(&r)
+    }
+
+    // MARK: YouTube
+
+    struct Check: Identifiable {
+        var id: String { title }
+        /// nil: worth knowing, not a pass or fail
+        var ok: Bool?
+        var title: String
+        var detail: String
+    }
+
+    /// How the edit measures up to what YouTube needs, as it stands with the current choices.
+    static func youtubeChecks(_ r: ShortReview) -> [Check] {
+        var out: [Check] = []
+        let list = ranges(r)
+        let length = self.length(of: list)
+        func clock(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
+        // When the first word is heard in the edit
+        var firstWord: Double?
+        if let first = list.first, let w = r.words.filter({ $0.startTime >= first.lowerBound - 0.01 && $0.startTime < first.upperBound }).min(by: { $0.startTime < $1.startTime }) {
+            firstWord = max(0, w.startTime - first.lowerBound)
+        }
+        // What's said in the first 3 seconds of the edit
+        var opening: [String] = []
+        var t = 0.0
+        for range in list where t < 3 {
+            for w in r.words where w.startTime >= range.lowerBound && w.startTime < range.upperBound && t + (w.startTime - range.lowerBound) < 3 {
+                opening.append(w.word)
+            }
+            t += range.upperBound - range.lowerBound
+        }
+        func clean(_ s: String) -> String { s.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) }
+        let small: Set<String> = ["the", "a", "an", "and", "or", "but", "so", "to", "of", "in", "on", "is", "it", "you", "i", "that", "this", "for", "with", "be", "are", "was"]
+        let said = Set(opening.map(clean)).subtracting(small)
+        let shown = Set(r.choices.hookText.split(separator: " ").map { clean(String($0)) }).subtracting(small)
+
+        if r.isLongForm {
+            out.append(Check(ok: r.choices.useHook && r.hook != nil, title: "A hook in the first 5 seconds",
+                             detail: r.choices.useHook && r.hook != nil
+                                ? "It opens on a moment from \(clock(r.lines[r.hook!.line].start)), then plays from the top."
+                                : "It opens on the first thing said. Pick a hook below to open on a stronger moment."))
+            out.append(Check(ok: nil, title: "\(clock(length)) after the cuts",
+                             detail: length < r.duration - 1 ? "\(clock(r.duration - length)) of silence, filler words and dropped lines taken out." : "Nothing's taken out yet."))
+        } else {
+            out.append(Check(ok: length <= shortsLimit, title: "3 minutes or less",
+                             detail: length <= shortsLimit ? "It runs \(clock(length))."
+                                : "It runs \(clock(length)), \(Int((length - shortsLimit).rounded(.up))) seconds over. YouTube only shows Shorts up to 3:00 in the Shorts feed, so switch off lines below until it fits."))
+            out.append(Check(ok: r.isShortShape, title: "Vertical or square",
+                             detail: r.isShortShape ? "The shape the Shorts feed shows."
+                                : "This is landscape, which the Shorts feed doesn't show. Make the short from Clips, which reframes it to vertical."))
+        }
+        if let f = firstWord {
+            out.append(Check(ok: f <= 0.6, title: "Talking from the first second",
+                             detail: f <= 0.6 ? "The first word comes \(String(format: "%.1f", f))s in."
+                                : "The first word comes \(String(format: "%.1f", f))s in. Switch on Remove silences, or start on another line."))
+        }
+        if r.hasBurnedText {
+            out.append(Check(ok: true, title: "Words on screen match what's said", detail: "Its captions are burned in."))
+        } else if !r.choices.useHookText || shown.isEmpty {
+            out.append(Check(ok: false, title: "Words on screen in the first seconds",
+                             detail: "Switch on the on-screen hook text. Words that match what's said help viewers, and YouTube, tell what it's about."))
+        } else {
+            let match = !said.isDisjoint(with: shown)
+            out.append(Check(ok: match, title: "Words on screen match what's said",
+                             detail: match ? "The hook text uses words said in the first 3 seconds."
+                                : "The hook text doesn't use any words said in the first 3 seconds. Use some of the same words, so the picture and the sound say the same thing."))
+        }
+        if r.hasMusic {
+            out.append(Check(ok: nil, title: "Music in the video",
+                             detail: "If it's someone else's song, a copyright claim can keep it out of the feed or mute it. Music you have the rights to, or none, is safest."))
+        }
+        return out
     }
 
     // MARK: Warnings

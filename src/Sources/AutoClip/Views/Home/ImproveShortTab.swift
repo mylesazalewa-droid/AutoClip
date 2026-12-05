@@ -44,7 +44,7 @@ struct ImproveShortTab: View {
                     ShortScriptView()
                 } else {
                 CinematicHero(path: nil, eyebrow: "Create", title: "Improve a Clip",
-                              detail: "Drop in a video you've already made. AutoClip looks for a stronger hook, silences to cut and a better order, and you choose what to keep. Your original file isn't changed.",
+                              detail: "Drop in a short or a long video you've already made. AutoClip finds the strongest hook, even from the middle, to open on, cuts the silences and filler words, and checks it's ready for YouTube. You choose what to keep. Your original file isn't changed.",
                               height: 400, icon: "wand.and.stars") {
                     Button { choose() } label: { Label("Choose a video", systemImage: "plus") }.buttonStyle(PrimaryButtonStyle())
                 }
@@ -181,6 +181,7 @@ private struct ShortReviewPage: View {
                 VStack(alignment: .leading, spacing: 16) {
                     scores
                     warnings
+                    youtubeCard
                     DropOffCard(review: $review, issues: dropOffs, playhead: playhead, real: results.latest(forVideo: review.path), onJump: jump)
                     hookCard
                     pacingCard
@@ -226,7 +227,10 @@ private struct ShortReviewPage: View {
         if let track = try? await AVURLAsset(url: URL(fileURLWithPath: review.path)).loadTracks(withMediaType: .video).first,
            let size = try? await track.load(.naturalSize), let t = try? await track.load(.preferredTransform) {
             let box = CGRect(origin: .zero, size: size).applying(t)
-            if box.height != 0 { aspect = abs(box.width / box.height) }
+            if box.height != 0 {
+                aspect = abs(box.width / box.height)
+                if review.aspect == nil { review.aspect = Double(aspect) }
+            }
         }
         if showAfter {
             do {
@@ -417,6 +421,39 @@ private struct ShortReviewPage: View {
         }
     }
 
+    /// What YouTube needs, checked against the edit as it stands
+    private var youtubeCard: some View {
+        let checks = ShortDoctor.youtubeChecks(review)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "play.rectangle.fill").foregroundColor(Theme.sand)
+                Text(review.isLongForm ? "Ready for YouTube" : "Ready for YouTube Shorts").font(.ui(size: 14, weight: .semibold)).foregroundColor(Theme.cream)
+                Spacer()
+                let failing = checks.filter { $0.ok == false }.count
+                Text(failing == 0 ? "All set" : "\(failing) to fix").font(.ui(size: 12, weight: .medium))
+                    .foregroundColor(failing == 0 ? Theme.good : Theme.warn)
+            }
+            ForEach(checks) { c in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: c.ok == true ? "checkmark.circle.fill" : c.ok == false ? "exclamationmark.circle.fill" : "info.circle")
+                        .foregroundColor(c.ok == true ? Theme.good : c.ok == false ? Theme.warn : Theme.muted)
+                        .font(.ui(size: 13))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(c.title).font(.ui(size: 13, weight: .semibold)).foregroundColor(Theme.cream)
+                        Text(c.detail).font(.ui(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            Text(review.isLongForm
+                 ? "After you upload: give it a clear title that says what it's about, and leave it up even if it starts slowly."
+                 : "After you upload: leave it up even if it starts slowly, since deleting and uploading it again can look like a copy. Spacing Shorts several hours apart gives each one its own start.")
+                .font(.ui(size: 11.5)).foregroundColor(Theme.faint).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.line, lineWidth: 1))
+    }
+
     private func line(_ i: Int) -> String {
         lines.indices.contains(i) ? ShortDoctor.spokenText(lines[i]) : ""
     }
@@ -443,11 +480,11 @@ private struct ShortReviewPage: View {
             }
         }) {
             if review.choices.useHook {
-                Toggle("Also keep it where it was said (play it twice, as a teaser)", isOn: $review.choices.keepHookInPlace)
+                Toggle(review.isLongForm ? "Also keep it where it was said (a cold open: the hook plays first, then the video from the top)" : "Also keep it where it was said (play it twice, as a teaser)", isOn: $review.choices.keepHookInPlace)
                     .toggleStyle(.checkbox).font(.ui(size: 13)).foregroundColor(Theme.text)
             }
             Rectangle().fill(Theme.line).frame(height: 1)
-            toggle($review.choices.useHookText, "Add on-screen hook text", "Shows for the first 3 seconds.")
+            toggle($review.choices.useHookText, "Add on-screen hook text", "Shows for the first 3 seconds. Use words that are said, so the picture and the sound say the same thing.")
             if review.choices.useHookText {
                 TextField("A few punchy words", text: $review.choices.hookText).textFieldStyle(.roundedBorder).font(.ui(size: 13))
             }

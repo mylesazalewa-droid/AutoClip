@@ -538,18 +538,23 @@ Respond with ONLY valid JSON, no markdown:
     }
 
     /// Reviews a finished short. With no key, it runs on this Mac's on-device AI.
-    func shortReview(lines: [(index: Int, start: Double, text: String)], duration: Double,
+    func shortReview(lines: [(index: Int, start: Double, text: String)], duration: Double, longForm: Bool = false,
                      provider: AIProvider, apiKey: String) async throws -> ShortIdea {
         let script = lines.map { "[\($0.index)] \(Int($0.start))s: \($0.text)" }.joined(separator: "\n")
+        let intro = longForm ? """
+You are an expert YouTube editor. This is the transcript of a finished \(Int(duration / 60))-minute long-form video, one numbered line per sentence. Viewers decide in the first 3–5 seconds whether to stay, so find the moment to play first as a cold open: the one line from anywhere in the video that makes people need to keep watching. The video then plays from the top in its own order. You can't add words anyone didn't say. Don't reorder: "order" must be []. Only "drop" lines that clearly drag (a tangent, a repeated point, housekeeping), and keep the speaker's meaning.
+""" : """
+You are an expert editor of YouTube Shorts. This is the transcript of a finished \(Int(duration))-second short, one numbered line per sentence. Viewers decide in the first 3–5 seconds whether to keep watching, so the opening matters most, and the best hook may be a line from the middle. You can only reorder or remove these lines. You can't add words anyone didn't say. Only suggest changes that really help, and keep the speaker's meaning. If it's already good, say so and leave things alone.\(duration > 180 ? " Shorts can be at most 180 seconds, so also drop lines that bring it under that." : "")
+"""
         let prompt = """
-You are an expert editor of short-form video. This is the transcript of a finished \(Int(duration))-second short, one numbered line per sentence. You can only reorder or remove these lines. You can't add words anyone didn't say. Only suggest changes that really help, and keep the speaker's meaning. If it's already good, say so and leave things alone.
+\(intro)
 
 \(script)
 
 Return:
 - "summary": 1–2 plain sentences on the biggest thing to improve.
 - "hook_score", "clarity_score", "ending_score": 0–100 for the video as it is.
-- "hook": a stronger opening if there is one, as {"line": number, "why": one sentence, "text": on-screen text of at most 8 words using the speaker's idea, "score_after": 0–100}. The line must make sense with nothing before it, with no "he", "that" or "so" pointing to something earlier. Use null if line 0 is already the best opening.
+- "hook": a stronger opening if there is one, as {"line": number, "why": one sentence, "text": on-screen text of at most 8 words, using the key words the speaker actually says in that line so the words on screen match the sound, "score_after": 0–100}. The line must make sense with nothing before it, with no "he", "that" or "so" pointing to something earlier. Use null if line 0 is already the best opening.
 - "hook_options": up to 3 other lines that could also open the video, in the same form as "hook". Same rule about making sense with nothing before them. Empty if there are none.
 - "order": every line to keep, in the best order, as numbers. Keep the original order unless moving something clearly helps. Don't place a line before the thing it depends on.
 - "order_why": one sentence, or "" if nothing moved.
